@@ -1,4 +1,5 @@
 use std::{
+    alloc::Layout,
     any::TypeId,
     collections::{HashMap, hash_map::Entry},
     hash::{BuildHasherDefault, Hasher},
@@ -8,7 +9,7 @@ use crate::memory::RowLayout;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TypeMeta {
-    pub layout: RowLayout,
+    pub layout: Layout,
     pub type_id: TypeId,
     pub type_name: fn() -> &'static str,
 }
@@ -17,15 +18,16 @@ impl TypeMeta {
     #[inline]
     pub const fn of<T: Copy + 'static>() -> Self {
         Self {
-            layout: RowLayout::of::<T>(),
+            layout: Layout::new::<T>(),
             type_id: TypeId::of::<T>(),
             type_name: std::any::type_name::<T>,
         }
     }
 
+    /// The row layout of the type, or `None` when it is zero-sized.
     #[inline(always)]
-    pub const fn is_zst(&self) -> bool {
-        self.layout.size() == 0
+    pub const fn row(&self) -> Option<RowLayout> {
+        RowLayout::new(self.layout)
     }
 
     #[inline(always)]
@@ -36,12 +38,13 @@ impl TypeMeta {
 
 pub trait HasMeta: Copy + 'static {
     const META: &'static TypeMeta;
-    const IS_ZST: bool;
+    /// The type's row layout, or `None` when it is zero-sized.
+    const ROW: Option<RowLayout>;
 }
 
 impl<T: Copy + 'static> HasMeta for T {
     const META: &TypeMeta = &TypeMeta::of::<Self>();
-    const IS_ZST: bool = core::mem::size_of::<Self>() == 0;
+    const ROW: Option<RowLayout> = RowLayout::new(Layout::new::<Self>());
 }
 
 /// Passes a `TypeId`'s own hash bits through unchanged. `TypeId` hashes

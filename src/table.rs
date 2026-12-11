@@ -2,14 +2,14 @@ use std::ptr::NonNull;
 
 use crate::{
     bundle::{Bundle, InsertEdge, RemoveEdge},
-    component::{ComponentId, registry::ComponentRegistry, signature::Signature},
+    component::{ComponentId, registry::Components, signature::Signature},
     ecs::Ecs,
     id::{
         Id,
         allocator::{IdAllocator, IdRecord},
     },
     memory::{RawBlock, RowLayout},
-    table_storage::{TableId, TableVec},
+    table_storage::{TableId, Tables},
 };
 
 pub(crate) struct Column {
@@ -133,22 +133,41 @@ impl Drop for TableData {
 }
 
 pub struct Table {
+    /// Every component the table holds, tags included. The table's identity.
     pub(crate) sig: Signature,
+    /// Components with a column, ascending. `cols[i]` is stored in column `i`.
+    pub(crate) cols: Box<[ComponentId]>,
     pub(crate) data: TableData,
 }
 
 impl Table {
-    pub(crate) fn create(id: TableId, components: &mut ComponentRegistry, sig: Signature) -> Self {
-        let columns = sig
-            .iter()
-            .map(|&cid| {
-                let ci = &mut components[cid];
-                ci.insert_table(id);
-                Column::new(ci.layout)
-            })
-            .collect();
+    pub(crate) fn create(id: TableId, components: &mut Components, sig: Signature) -> Self {
+        let mut cols = Vec::new();
+        let mut columns = Vec::new();
 
-        Self { sig, data: TableData::new(columns) }
+        for &cid in sig.iter() {
+            let ci = &mut components[cid];
+            ci.insert_table(id);
+            if let Some(row) = ci.row {
+                cols.push(cid);
+                columns.push(Column::new(row));
+            }
+        }
+
+        Self {
+            sig,
+            cols: cols.into(),
+            data: TableData::new(columns.into()),
+        }
+    }
+
+    /// The table with no components.
+    pub(crate) fn empty() -> Self {
+        Self {
+            sig: Signature::from([]),
+            cols: Box::new([]),
+            data: TableData::new(Box::new([])),
+        }
     }
 
     #[inline]
@@ -171,10 +190,16 @@ impl Table {
         self.sig.has_id(&id)
     }
 
+    /// The column index storing `id`, if this table has a column for it.
+    #[inline]
+    pub(crate) fn column_index(&self, id: ComponentId) -> Option<u32> {
+        self.cols.binary_search(&id).ok().map(|i| i as u32)
+    }
+
     /// The column storing `id`, if this table has it.
     #[inline]
     pub(crate) fn column_of(&self, id: ComponentId) -> Option<&Column> {
-        self.sig.find_id(&id).map(|i| &self.data.columns[i])
+        self.column_index(id).map(|i| self.column(i))
     }
 
     /// Borrow a column by index.
@@ -196,7 +221,7 @@ impl Table {
 /// - `id` is live at `r`.
 /// - `edge` was built for `r.table` and `bundle`'s set.
 pub(crate) unsafe fn insert(
-    tables: &mut TableVec<Table>,
+    tables: &mut Tables,
     ids: &mut IdAllocator,
     r: IdRecord,
     edge: &InsertEdge,
@@ -256,7 +281,7 @@ pub(crate) unsafe fn insert(
 /// # Safety
 /// - `id` is live at `r`.
 /// - `edge` was built for `r.table`.
-pub(crate) unsafe fn remove(tables: &mut TableVec<Table>, ids: &mut IdAllocator, r: IdRecord, edge: &RemoveEdge) {
+pub(crate) unsafe fn remove(tables: &mut Tables, ids: &mut IdAllocator, r: IdRecord, edge: &RemoveEdge) {
     if edge.dst == r.table {
         return;
     }
@@ -284,15 +309,6 @@ pub(crate) unsafe fn remove(tables: &mut TableVec<Table>, ids: &mut IdAllocator,
     ids.set_location(id, IdRecord { table: edge.dst, row: dst_row });
 }
 
-/// Gets the id at `r`.
-///
-/// # Panics
-/// Panics if `r.row` is out of bounds for `r.table`.
-#[inline(always)]
-pub(crate) fn get_id(ecs: &Ecs, r: IdRecord) -> Id {
-    ecs.storage.tables[r.table].data.ids[r.row as usize]
-}
-
 /// Removes the row at `r`, moving the table's last row into its place.
 ///
 /// # Panics
@@ -314,13 +330,12 @@ pub(crate) unsafe fn create_row(table: &mut Table, id: Id, writes: &[u32], bundl
     let row = unsafe { table.data.push_row(id) };
     let mut cols = writes.iter();
     bundle.write(|p| {
-        if let Some(&col) = cols.next() {
-            // SAFETY:
-            // - `row` is within capacity.
-            // - `writes` holds one column per field in field order, so `p`
-            //   is a value of `col`'s component.
-            unsafe { table.column(col).write_raw(row, p) };
-        }
+        let &col = cols.next().expect("xecs: bundle writes all named columns");
+        // SAFETY:
+        // - `row` is within capacity.
+        // - `writes` holds one column per sized field in field order, so
+        //   `p` is a value of `col`'s component.
+        unsafe { table.column(col).write_raw(row, p) };
     });
     row
 }

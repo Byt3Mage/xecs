@@ -4,9 +4,9 @@ use ahash::AHashMap;
 
 use crate::{
     bundle::{InsertEdge, RemoveEdge},
-    component::{registry::ComponentRegistry, signature::Signature},
+    component::{registry::Components, signature::Signature},
     macros::{declare_id, map},
-    table::{Table, TableData},
+    table::Table,
     type_meta::TypeIdMap,
 };
 
@@ -101,12 +101,10 @@ impl TableStorage {
     pub const ROOT: TableId = TableId::from_raw(0).unwrap();
 
     pub(crate) fn new() -> Self {
-        let sig = Signature::from([]);
+        let root = Table::empty();
+        let sig = root.sig.clone();
         Self {
-            tables: TableVec(vec![Table {
-                sig: sig.clone(),
-                data: TableData::new(Box::new([])),
-            }]),
+            tables: TableVec(vec![root]),
             inserts: TableVec(vec![TypeIdMap::new()]),
             removes: TableVec(vec![TypeIdMap::new()]),
             sig_to_id: map![sig => Self::ROOT],
@@ -114,7 +112,7 @@ impl TableStorage {
     }
 
     /// The table with signature `sig`, creating it if it doesn't exist.
-    pub(crate) fn get_or_create(&mut self, components: &mut ComponentRegistry, sig: Signature) -> TableId {
+    pub(crate) fn get_or_create(&mut self, components: &mut Components, sig: Signature) -> TableId {
         let id = TableId::from_raw(self.tables.len() as u32).expect("too many tables");
         *self.sig_to_id.entry(sig).or_insert_with_key(|sig| {
             self.tables.push(Table::create(id, components, sig.clone()));

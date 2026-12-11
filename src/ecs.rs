@@ -2,13 +2,16 @@ use std::sync::atomic::AtomicU32;
 
 use crate::{
     AccessError, Field, IdsExhausted, Query, QueryData, QueryFilter,
-    bundle::{self, Bundle, BundleRegistry, ColumnSet, ComponentSet},
-    component::{self, Component, ComponentDesc, ComponentId, registry::ComponentRegistry},
+    bundle::{self, Bundle, Bundles, ComponentSet, DefaultSet},
+    component::{
+        self, Component, ComponentDesc, ComponentId,
+        registry::{Components, RegisterError},
+    },
     id::{
         Id,
         allocator::{IdAllocator, IdRecord, NotAlive},
     },
-    relation::{self, RelateError, Relation, registry::RelationRegistry},
+    relation::{self, RelateError, Relation, registry::Relations},
     table::{self},
     table_storage::TableStorage,
 };
@@ -21,9 +24,9 @@ fn ecs_id_allocate() -> u32 {
 pub struct Ecs {
     ecs_id: u32,
     pub(crate) ids: IdAllocator,
-    pub(crate) components: ComponentRegistry,
-    pub(crate) relations: RelationRegistry,
-    pub(crate) bundles: BundleRegistry,
+    pub(crate) components: Components,
+    pub(crate) relations: Relations,
+    pub(crate) bundles: Bundles,
     pub(crate) storage: TableStorage,
 }
 
@@ -38,9 +41,9 @@ impl Ecs {
         Self {
             ecs_id: ecs_id_allocate(),
             ids: IdAllocator::new(),
-            components: ComponentRegistry::new(),
-            relations: RelationRegistry::new(),
-            bundles: BundleRegistry::new(),
+            components: Components::new(),
+            relations: Relations::new(),
+            bundles: Bundles::new(),
             storage: TableStorage::new(),
         }
     }
@@ -52,8 +55,20 @@ impl Ecs {
 
     /// Creates a new runtime component and returns its [ComponentId].
     #[inline(always)]
-    pub fn new_component(&mut self, desc: ComponentDesc) -> ComponentId {
+    pub fn new_component(&mut self, desc: ComponentDesc) -> Result<ComponentId, RegisterError> {
         self.components.new_component(desc)
+    }
+
+    /// The name of the component `id`, if it is registered.
+    #[inline]
+    pub fn component_name(&self, id: ComponentId) -> Option<&str> {
+        self.components.get(id).map(|info| &*info.name)
+    }
+
+    /// The component named or aliased `name`.
+    #[inline]
+    pub fn find_component(&self, name: &str) -> Option<ComponentId> {
+        self.components.find(name)
     }
 
     /// Creates a new [Id] with no components.
@@ -121,8 +136,15 @@ impl Ecs {
         self.insert_bundle(id, Field::<C>::new(v))
     }
 
+    /// Inserts every component of `S` with its default value, overwriting
+    /// values `id` already has.
     #[inline(always)]
-    pub fn remove<S: ColumnSet>(&mut self, id: Id) {
+    pub fn add<S: DefaultSet>(&mut self, id: Id) -> Result<(), NotAlive> {
+        self.insert_bundle(id, S::defaults())
+    }
+
+    #[inline(always)]
+    pub fn remove<S: ComponentSet>(&mut self, id: Id) {
         let Ok(r) = self.ids.get(id) else { return };
         bundle::remove::<S>(self, r);
     }

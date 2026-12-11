@@ -58,10 +58,22 @@ pub unsafe trait SliceData: QueryData {
     unsafe fn slice<'a>(fetch: Self::Fetch, len: usize) -> Self::Slice<'a>;
 }
 
+/// Fails to compile for tags, which have no column; they are matched with
+/// `With` and `Without`.
+#[inline(always)]
+const fn assert_sized<K: Component>() {
+    const {
+        assert!(
+            size_of::<K::Data>() > 0,
+            "tags have no column; match them with `With`/`Without`"
+        )
+    };
+}
+
 /// Column index of `K` in `table`.
 #[inline]
 fn column_of<K: Component>(table: &Table) -> Option<u32> {
-    table.sig.find_id(&component::id::<K>()).map(|col| col as u32)
+    table.column_index(component::id::<K>())
 }
 
 // SAFETY: reads `K`'s column, which `resolve` found in the table.
@@ -71,6 +83,7 @@ unsafe impl<K: Component> QueryData for &K {
     type Fetch = NonNull<K::Data>;
 
     fn access(access: &mut AccessSet) -> Result<(), AccessError> {
+        assert_sized::<K>();
         access.read(component::id::<K>())
     }
 
@@ -112,6 +125,7 @@ unsafe impl<K: Component> QueryData for &mut K {
     type Fetch = NonNull<K::Data>;
 
     fn access(access: &mut AccessSet) -> Result<(), AccessError> {
+        assert_sized::<K>();
         access.write(component::id::<K>())
     }
 

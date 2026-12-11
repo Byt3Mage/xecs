@@ -20,7 +20,18 @@ pub struct RowLayout(Layout);
 impl RowLayout {
     #[inline(always)]
     pub const fn of<T: Copy + 'static>() -> Self {
+        const { assert!(size_of::<T>() > 0, "ZSTs have no row layout") };
         Self(Layout::new::<T>())
+    }
+
+    /// The row layout of `layout`, padded to its alignment, or `None` when
+    /// `layout` is zero-sized.
+    #[inline]
+    pub const fn new(layout: Layout) -> Option<Self> {
+        match layout.size() {
+            0 => None,
+            _ => Some(Self(layout.pad_to_align())),
+        }
     }
 
     #[inline(always)]
@@ -43,10 +54,12 @@ impl RowLayout {
         self.0.size() == 0
     }
 
+    /// `self` followed by `next`, padded to the combined alignment, and the
+    /// offset of `next`.
     #[inline(always)]
-    pub const fn extend(&self, next: Self) -> Result<(Self, usize), LayoutOverflow> {
-        match self.0.extend(next.0) {
-            Ok((l, off)) => Ok((Self(l), off)),
+    pub const fn extend(&self, next: Layout) -> Result<(Self, usize), LayoutOverflow> {
+        match self.0.extend(next) {
+            Ok((l, off)) => Ok((Self(l.pad_to_align()), off)),
             Err(_) => Err(LayoutOverflow),
         }
     }
@@ -80,7 +93,8 @@ impl RowLayout {
 }
 
 /// Untyped storage for rows of one `RowLayout`. Capacity is tracked by
-/// the owner.
+/// the owner. At capacity zero nothing is allocated, and the pointer is
+/// dangling and aligned for the layout.
 ///
 /// Elements are `Copy`, so rows are plain bytes. A row may be overwritten
 /// or abandoned without any cleanup, and relocation is a byte copy.
@@ -95,24 +109,19 @@ impl RawBlock {
         self.ptr
     }
 
-    /// Grow to hold exactly `new_cap` rows. No-op for zero-sized elements.
+    /// Grow to hold exactly `new_cap` rows.
     ///
     /// # Safety
-    /// - `old_cap` is this block's current capacity, from a previous
-    ///   `grow`/`shrink` on the same `rm`.
+    /// - `old_cap` is this block's current capacity under `rl`.
     /// - `new_cap > old_cap`.
     pub(crate) unsafe fn grow(&mut self, rl: RowLayout, old_cap: u32, new_cap: u32) {
         debug_assert!(new_cap > old_cap);
 
-        if rl.is_zst() {
-            return;
-        }
-
         let layout = rl.array(new_cap).expect("capacity overflow");
 
-        // SAFETY: `layout` has non-zero size — `new_cap` exceeds `old_cap`
-        // and the stride is non-zero. On the realloc path `self.ptr` came
-        // from `rm.array(old_cap)` per the caller's obligation.
+        // SAFETY: `layout` has non-zero size, since `new_cap > 0` and rows
+        // are never zero-sized. On the realloc path `self.ptr` came from
+        // `rl.array(old_cap)` per the caller's obligation.
         let ptr = unsafe {
             match old_cap {
                 0 => alloc(layout),
@@ -127,93 +136,55 @@ impl RawBlock {
         self.ptr = NonNull::new(ptr).unwrap_or_else(|| handle_alloc_error(layout));
     }
 
-    /// Shrink to hold exactly `new_cap` rows, releasing the allocation
-    /// when `new_cap` is zero. No-op for zero-sized elements.
-    ///
-    /// # Safety
-    /// - `old_cap` is this block's current capacity, from a previous
-    ///   `grow`/`shrink` on the same `rm`.
-    /// - `new_cap < old_cap`.
-    /// - No row at or past `new_cap` is live. Values there are lost
-    ///   without being dropped.
-    pub(crate) unsafe fn shrink(&mut self, rl: RowLayout, old_cap: u32, new_cap: u32) {
-        debug_assert!(new_cap < old_cap);
-
-        if rl.is_zst() || old_cap == 0 {
-            return;
-        }
-
-        let old_layout = rl.array(old_cap).expect("capacity overflow");
-
-        if new_cap == 0 {
-            // SAFETY: `self.ptr` came from `old_layout`, and the caller
-            // guarantees no live rows remain.
-            unsafe { dealloc(self.ptr.as_ptr(), old_layout) };
-            self.ptr = rl.dangling_ptr();
-            return;
-        }
-
-        let layout = rl.array(new_cap).expect("capacity overflow");
-
-        // SAFETY: `self.ptr` came from `old_layout`. Shrinking preserves
-        // the first `new_cap` rows, all of which remain live.
-        let ptr = unsafe { realloc(self.ptr.as_ptr(), old_layout, layout.size()) };
-        self.ptr = NonNull::new(ptr).unwrap_or_else(|| handle_alloc_error(layout));
-    }
-
     /// Release the allocation.
     ///
     /// # Safety
-    /// `cap` is current, and no row in the block is live.
+    /// `cap` is this block's current capacity under `rl`.
     pub(crate) unsafe fn dealloc(&mut self, rl: RowLayout, cap: u32) {
-        if rl.is_zst() || cap == 0 {
+        if cap == 0 {
             return;
         }
+        // SAFETY: `self.ptr` came from `rl.array(cap)`
         unsafe { dealloc(self.ptr.as_ptr(), rl.array(cap).expect("capacity overflow")) };
         self.ptr = rl.dangling_ptr();
     }
 
+    /// The address of row `i`.
+    ///
+    /// # Safety
+    /// `i <= cap`, and `stride` is the size of this block's row layout.
     #[inline(always)]
-    pub(crate) unsafe fn row(&self, size: usize, i: u32) -> NonNull<u8> {
-        // SAFETY: callers keep `i` within capacity. For a zero stride
-        // this is the aligned base, which is what a ZST access wants.
-        unsafe { self.ptr.add(i as usize * size) }
+    pub(crate) unsafe fn row(&self, stride: usize, i: u32) -> NonNull<u8> {
+        // SAFETY: the offset stays within or one past the allocation.
+        unsafe { self.ptr.add(i as usize * stride) }
     }
 
-    /// Relocate `count` rows within this block. Ranges may overlap.
+    /// Copy `count` rows within this block. Ranges may overlap.
     ///
     /// # Safety
-    /// Both ranges are within capacity. Values are *moved*: the source
-    /// rows are dead afterwards and must not be dropped, and the
-    /// destination must have held nothing live.
+    /// Both ranges are within capacity, and `stride` is the size of this
+    /// block's row layout.
     #[inline]
-    pub(crate) unsafe fn shift(&mut self, row_size: usize, src: u32, dst: u32, count: u32) {
-        if row_size == 0 || count == 0 || src == dst {
-            return;
-        }
-
+    pub(crate) unsafe fn shift(&mut self, stride: usize, src: u32, dst: u32, count: u32) {
         unsafe {
-            let src = self.row(row_size, src);
-            let dst = self.row(row_size, dst);
-            src.copy_to(dst, (count as usize) * row_size);
-        };
+            let src = self.row(stride, src);
+            let dst = self.row(stride, dst);
+            src.copy_to(dst, (count as usize) * stride);
+        }
     }
 
-    /// Relocate `count` rows into another block.
+    /// Copy `count` rows into another block.
     ///
     /// # Safety
-    /// Both blocks use the same size; both ranges are within their capacities;
-    /// the blocks are distinct allocations.
+    /// Both blocks have row size `stride`; both ranges are within their
+    /// capacities; the blocks are distinct allocations.
     #[inline]
-    pub(crate) unsafe fn copy_rows(&self, row_size: usize, src: u32, dest: &RawBlock, dst: u32, count: u32) {
-        if row_size == 0 || count == 0 {
-            return;
-        }
+    pub(crate) unsafe fn copy_rows(&self, stride: usize, src: u32, dest: &RawBlock, dst: u32, count: u32) {
         unsafe {
-            let src = self.row(row_size, src);
-            let dst = dest.row(row_size, dst);
-            src.copy_to_nonoverlapping(dst, (count as usize) * row_size);
-        };
+            let src = self.row(stride, src);
+            let dst = dest.row(stride, dst);
+            src.copy_to_nonoverlapping(dst, (count as usize) * stride);
+        }
     }
 
     /// Overwrite row `at` with row `last`, mirroring `Vec::swap_remove`
@@ -221,10 +192,10 @@ impl RawBlock {
     /// becomes `last`.
     ///
     /// # Safety
-    /// `at <= last` and both are within capacity.
+    /// `at <= last`, both are within capacity, and `stride` is the size of
+    /// this block's row layout.
     #[inline]
-    pub(crate) unsafe fn swap_remove(&mut self, row_size: usize, at: u32, last: u32) {
-        debug_assert!(at <= last);
-        unsafe { self.shift(row_size, last, at, 1) };
+    pub(crate) unsafe fn swap_remove(&mut self, stride: usize, at: u32, last: u32) {
+        unsafe { self.shift(stride, last, at, 1) };
     }
 }

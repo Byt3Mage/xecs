@@ -1,7 +1,7 @@
 use std::ptr::NonNull;
 
 use crate::{
-    Component, ComponentKey, IdsExhausted,
+    Component, ComponentKey, HasMeta, IdsExhausted,
     component::{ComponentId, signature::Signature},
     ecs::Ecs,
     id::{
@@ -47,12 +47,38 @@ impl<K: Component> ComponentSet for K {}
 /// # Safety
 /// `write` calls `sink` exactly once per id of `Set::ids()`, in that order,
 /// each time with a pointer to a valid value of that component's type that
-/// is readable for the duration of the call.
+/// is readable for the duration of the call. Tags are skipped.
 pub unsafe trait Bundle: Copy {
     type Set: ColumnSet;
 
     /// Hands each payload to `sink`, in field order.
     fn write(self, sink: impl FnMut(NonNull<u8>));
+}
+
+/// A component set whose every component has a default value. Tags
+/// qualify: their data is `()`.
+pub trait DefaultSet: ComponentSet {
+    type Bundle: Bundle<Set = Self>;
+
+    /// The default value of every component, in field order.
+    fn defaults() -> Self::Bundle;
+}
+
+impl<K: Component<Data: Default>> DefaultSet for K {
+    type Bundle = Field<K>;
+
+    #[inline(always)]
+    fn defaults() -> Self::Bundle {
+        Field(Default::default())
+    }
+}
+
+/// Hands `field`'s payload to `sink` unless `K` is a tag.
+#[inline(always)]
+fn emit<K: Component>(field: &Field<K>, sink: &mut impl FnMut(NonNull<u8>)) {
+    if <K::Data as HasMeta>::ROW.is_some() {
+        sink(NonNull::from_ref(&field.0).cast());
+    }
 }
 
 /// A value of the static component `K`.
@@ -75,19 +101,19 @@ impl<K: Component> Clone for Field<K> {
 
 impl<K: Component> Copy for Field<K> {}
 
-// SAFETY: one payload, of `K::Value`, matching `K::ids()`.
+// SAFETY: one payload of `K::Data` when `K` is sized, none when it is a tag.
 unsafe impl<K: Component> Bundle for Field<K> {
     type Set = K;
 
     #[inline(always)]
     fn write(self, mut sink: impl FnMut(NonNull<u8>)) {
-        sink(NonNull::from_ref(&self.0).cast());
+        emit(&self, &mut sink);
     }
 }
 
-/// Implements `ComponentSet` and `Bundle` for tuples of two or more
-/// components. One-element tuples are left unimplemented so a single
-/// component is always spelled `K` / `Field<K>`.
+/// Implements `ComponentSet`, `DefaultSet` and `Bundle` for tuples of two
+/// or more components. One-element tuples are left unimplemented so a
+/// single component is always spelled `K` / `Field<K>`.
 macro_rules! impl_tuples {
     ($K0:ident, $($K:ident),+ $(,)?) => {
         impl<$K0: Component, $($K: Component),+> ColumnSet for ($K0, $($K,)+) {
@@ -97,8 +123,17 @@ macro_rules! impl_tuples {
 
         impl<$K0: Component, $($K: Component),+> ComponentSet for ($K0, $($K,)+) {}
 
-        // SAFETY: one payload per field, of that field's `K::Value`, in the
-        // same order as `Set::KEYS`.
+        impl<$K0: Component<Data: Default>, $($K: Component<Data: Default>),+> DefaultSet for ($K0, $($K,)+) {
+            type Bundle = (Field<$K0>, $(Field<$K>,)+);
+
+            #[inline(always)]
+            fn defaults() -> Self::Bundle {
+                (Field(Default::default()), $(Field::<$K>(Default::default()),)+)
+            }
+        }
+
+        // SAFETY: one payload per sized field, of that field's `K::Data`, in
+        // the same order as `Set::KEYS`.
         unsafe impl<$K0: Component, $($K: Component),+> Bundle for (Field<$K0>, $(Field<$K>,)+) {
             type Set = ($K0, $($K,)+);
 
@@ -106,8 +141,8 @@ macro_rules! impl_tuples {
             fn write(self, mut sink: impl FnMut(NonNull<u8>)) {
                 #[allow(non_snake_case)]
                 let ($K0, $($K,)+) = self;
-                sink(NonNull::from_ref(&$K0.0).cast());
-                $(sink(NonNull::from_ref(&$K.0).cast());)+
+                emit(&$K0, &mut sink);
+                $(emit(&$K, &mut sink);)+
             }
         }
     };
@@ -130,21 +165,23 @@ impl_tuples!(K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, K12, K13, K14);
 impl_tuples!(K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, K12, K13, K14, K15);
 
 struct ColumnSetInfo {
-    /// Sorted signature of the set's components.
+    /// Sorted signature of the set's components, tags included.
     sig: Signature,
-    /// `(component, field index)`, ascending by component.
+    /// `(component, sized field index)` of each sized component, ascending
+    /// by component. The index counts sized fields only, in field order.
     fields: Box<[(ComponentId, u32)]>,
 }
 
 impl ColumnSetInfo {
     fn from_set<S: ColumnSet>() -> Self {
-        let mut fields: Box<_> = S::KEYS.iter().enumerate().map(|(i, k)| (k.id(), i as u32)).collect();
+        let sig = Signature::from(S::KEYS.iter().map(|k| k.id()).collect::<Vec<_>>());
+        let mut fields: Box<_> = S::KEYS
+            .iter()
+            .filter(|k| k.meta().row().is_some())
+            .enumerate()
+            .map(|(i, k)| (k.id(), i as u32))
+            .collect();
         fields.sort_unstable_by_key(|f| f.0);
-        debug_assert!(
-            fields.windows(2).all(|pair| pair[0].0 != pair[1].0),
-            "component set repeats a component id"
-        );
-        let sig = Signature::from(fields.iter().map(|&(c, _)| c).collect::<Vec<_>>());
         Self { sig, fields }
     }
 }
@@ -175,11 +212,11 @@ pub(crate) struct RemoveEdge {
     pub(crate) moves: Box<[Move]>,
 }
 
-pub(crate) struct BundleRegistry {
+pub(crate) struct Bundles {
     sets: TypeIdMap<ColumnSetInfo>,
 }
 
-impl BundleRegistry {
+impl Bundles {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self { sets: TypeIdMap::new() }
@@ -192,14 +229,14 @@ impl BundleRegistry {
     }
 }
 
-/// Column of each field in `sig`, in field order.
+/// Column of each field in `cols`, in field order.
 ///
-/// `sig` contains every field.
-fn plan_in_place(sig: &Signature, fields: &[(ComponentId, u32)]) -> Box<[u32]> {
+/// `cols` contains every field.
+fn plan_in_place(cols: &[ComponentId], fields: &[(ComponentId, u32)]) -> Box<[u32]> {
     let mut writes = vec![0; fields.len()].into_boxed_slice();
     let mut fields = fields.iter().peekable();
 
-    for (col, &c) in sig.iter().enumerate() {
+    for (col, &c) in cols.iter().enumerate() {
         if let Some(&(_, field)) = fields.next_if(|&&(f, _)| f == c) {
             writes[field as usize] = col as u32;
         }
@@ -208,15 +245,19 @@ fn plan_in_place(sig: &Signature, fields: &[(ComponentId, u32)]) -> Box<[u32]> {
     writes
 }
 
-/// Fills each column of `dst_sig`, which is `src_sig ∪ fields`: from its
+/// Fills each column of `dst_cols`, which is `src_cols ∪ fields`: from its
 /// field when the set has that component, otherwise from the source.
-fn plan_moved(src_sig: &Signature, dst_sig: &Signature, fields: &[(ComponentId, u32)]) -> (Box<[u32]>, Box<[Move]>) {
+fn plan_moved(
+    src_cols: &[ComponentId],
+    dst_cols: &[ComponentId],
+    fields: &[(ComponentId, u32)],
+) -> (Box<[u32]>, Box<[Move]>) {
     let mut writes = vec![0; fields.len()].into_boxed_slice();
-    let mut moves = Vec::with_capacity(src_sig.len());
+    let mut moves = Vec::with_capacity(src_cols.len());
     let mut fields = fields.iter().peekable();
-    let mut source = src_sig.iter().enumerate().peekable();
+    let mut source = src_cols.iter().enumerate().peekable();
 
-    for (col, &c) in dst_sig.iter().enumerate() {
+    for (col, &c) in dst_cols.iter().enumerate() {
         let col = col as u32;
         let from_source = source.next_if(|&(_, &s)| s == c);
 
@@ -233,12 +274,12 @@ fn plan_moved(src_sig: &Signature, dst_sig: &Signature, fields: &[(ComponentId, 
     (writes, moves.into())
 }
 
-/// Moves of every component `dst_sig` keeps from `src_sig`.
+/// Moves of every column `dst_cols` keeps from `src_cols`.
 ///
-/// `dst_sig` is a subset of `src_sig`.
-fn plan_remove(src_sig: &Signature, dst_sig: &Signature) -> Box<[Move]> {
-    let mut kept = dst_sig.iter().enumerate().peekable();
-    src_sig
+/// `dst_cols` is a subset of `src_cols`.
+fn plan_remove(src_cols: &[ComponentId], dst_cols: &[ComponentId]) -> Box<[Move]> {
+    let mut kept = dst_cols.iter().enumerate().peekable();
+    src_cols
         .iter()
         .enumerate()
         .filter_map(|(src, &c)| {
@@ -257,13 +298,13 @@ fn build_insert<S: ColumnSet>(ecs: &mut Ecs, src: TableId) -> InsertEdge {
     match storage.tables[src].sig.try_union(&info.sig) {
         None => InsertEdge {
             dst: src,
-            writes: plan_in_place(&storage.tables[src].sig, &info.fields),
+            writes: plan_in_place(&storage.tables[src].cols, &info.fields),
             moves: Box::new([]),
         },
         Some(sig) => {
             let dst = storage.get_or_create(&mut ecs.components, sig);
             let (src_table, dst_table) = storage.tables.get_2(src, dst);
-            let (writes, moves) = plan_moved(&src_table.sig, &dst_table.sig, &info.fields);
+            let (writes, moves) = plan_moved(&src_table.cols, &dst_table.cols, &info.fields);
             InsertEdge { dst, writes, moves }
         }
     }
@@ -280,7 +321,7 @@ fn build_remove<S: ColumnSet>(ecs: &mut Ecs, src: TableId) -> RemoveEdge {
         Some(sig) => {
             let dst = storage.get_or_create(&mut ecs.components, sig);
             let (src_table, dst_table) = storage.tables.get_2(src, dst);
-            let moves = plan_remove(&src_table.sig, &dst_table.sig);
+            let moves = plan_remove(&src_table.cols, &dst_table.cols);
             RemoveEdge { dst, moves }
         }
     }
@@ -362,9 +403,9 @@ pub(crate) fn create<B: Bundle>(ecs: &mut Ecs, f: impl FnOnce(Id) -> B) -> Resul
             let table = &mut tables[edge.dst];
             table.data.reserve(1);
             // SAFETY:
-            // - capacity for the row is reserved by the caller.
+            // - capacity for the row is reserved above.
             // - the root table has no columns, so an edge out of it writes every
-            //   column of its destination, one per field of `B::Set`.
+            //   column of its destination, one per sized field of `B::Set`.
             let row = unsafe { table::create_row(table, id, &edge.writes, f(id)) };
             IdRecord { table: edge.dst, row }
         })
@@ -386,9 +427,9 @@ pub(crate) fn batch_create<B: Bundle>(
         for i in 0..n {
             ids.new_id(|id| {
                 // SAFETY:
-                // - capacity for the row is reserved by the caller.
+                // - capacity for the row is reserved above.
                 // - the root table has no columns, so an edge out of it writes every
-                //   column of its destination, one per field of `B::Set`.
+                //   column of its destination, one per sized field of `B::Set`.
                 let row = unsafe { table::create_row(table, id, &edge.writes, f(i, id)) };
                 IdRecord { table: edge.dst, row }
             })?;

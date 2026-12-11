@@ -41,12 +41,12 @@ impl Walk {
     }
 }
 
-pub struct RelationRegistry {
+pub struct Relations {
     pub(crate) infos: Vec<RelationInfo>,
     pub(crate) walk: Walk,
 }
 
-impl RelationRegistry {
+impl Relations {
     pub fn new() -> Self {
         let keys = &static_relations().keys;
         let infos = keys.iter().map(|k| RelationInfo::from_key(k).unwrap()).collect();
@@ -54,7 +54,7 @@ impl RelationRegistry {
     }
 }
 
-impl std::ops::Index<RelationId> for RelationRegistry {
+impl std::ops::Index<RelationId> for Relations {
     type Output = RelationInfo;
 
     #[inline]
@@ -63,7 +63,7 @@ impl std::ops::Index<RelationId> for RelationRegistry {
     }
 }
 
-impl std::ops::IndexMut<RelationId> for RelationRegistry {
+impl std::ops::IndexMut<RelationId> for Relations {
     #[inline]
     fn index_mut(&mut self, index: RelationId) -> &mut Self::Output {
         &mut self.infos[index.index()]

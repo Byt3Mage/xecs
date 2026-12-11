@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, ptr::NonNull};
+use std::{alloc::Layout, marker::PhantomData, ptr::NonNull};
 
 use crate::{
     Bundle, ComponentKey, HasMeta, Id, Relation,
@@ -42,7 +42,7 @@ impl EdgeLayout {
     }
 
     #[inline(always)]
-    pub const fn new(data: RowLayout) -> Result<Self, LayoutOverflow> {
+    pub const fn new(data: Layout) -> Result<Self, LayoutOverflow> {
         match RowLayout::of::<Id>().extend(data) {
             Ok((layout, offset)) => Ok(Self { layout: layout.pad_to_align(), offset }),
             Err(err) => Err(err),
