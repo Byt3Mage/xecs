@@ -1,7 +1,7 @@
 use std::{error::Error, num::NonZeroU32};
 
 use xecs::{
-    Component, Ecs, Id, Native, Opt, bundle, schema,
+    Component, Ecs, Id, Native, Opt, insert, schema,
     shape::{Kind, Tag},
 };
 
@@ -27,7 +27,9 @@ fn converts_both_ways() {
 
 #[test]
 fn shape_is_a_u8_tagged_union() {
-    let Kind::Union(tag, variants) = Opt::<Id>::SHAPE.kind() else { panic!("expected a union shape") };
+    let Kind::Union(tag, variants) = Opt::<Id>::SHAPE.kind() else {
+        panic!("expected a union shape")
+    };
     assert_eq!(*tag, Tag::U8);
     assert_eq!((variants[0].name, variants[0].value), ("None", 0));
     assert_eq!((variants[1].name, variants[1].value), ("Some", 1));
@@ -53,8 +55,8 @@ fn option_components_use_opt_as_repr() {
 #[test]
 fn option_components_store_options() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
-    let a = ecs.create(bundle!(Target: Some(id(4)), Charge: Opt::Some(0.5)))?;
-    let b = ecs.create(bundle!(Target, Charge))?;
+    let a = insert!(ecs, {Target: Some(id(4)), Charge: Opt::Some(0.5)})?;
+    let b = insert!(ecs, {Target: None, Charge: Opt::None})?;
 
     assert_eq!(*ecs.get::<Target>(a)?, Some(id(4)));
     assert_eq!(*ecs.get::<Charge>(a)?, Opt::Some(0.5));

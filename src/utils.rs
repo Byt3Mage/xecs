@@ -1,6 +1,8 @@
 use core::fmt;
 use std::{cmp::Ordering, num::NonZeroU32, sync::atomic::AtomicU32};
 
+use ahash::AHashMap;
+
 /// A non-max 32-bit id
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -50,7 +52,7 @@ impl fmt::Debug for NonMaxU32 {
     }
 }
 
-/// The id slot of one static component, assigned by `static_components`.
+/// The id slot of one static key, assigned when its kind's keys are sorted.
 #[derive(Debug)]
 #[repr(transparent)]
 pub struct KeySlot(AtomicU32);
@@ -69,5 +71,73 @@ impl KeySlot {
     #[inline(always)]
     pub(crate) fn store(&self, slot: u32) {
         self.0.store(slot, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A key declared statically: its name, former names, and the slot its id is
+/// stored in.
+pub(crate) trait StaticKey: Sync + 'static {
+    /// What the keys name, for panic messages.
+    const KIND: &'static str;
+
+    fn slot(&self) -> &KeySlot;
+    fn path(&self) -> &'static str;
+    fn aliases(&self) -> &'static [&'static str];
+}
+
+/// Static keys sorted by path, with every path and alias mapped to its key's
+/// index. A key's id is its index.
+pub(crate) struct Statics<K: 'static> {
+    pub(crate) keys: Box<[&'static K]>,
+    names: AHashMap<&'static str, u32>,
+}
+
+impl<K: StaticKey> Statics<K> {
+    /// Sorts `keys` by path and stores each key's index in its slot.
+    ///
+    /// # Panics
+    /// Panics if there are `u32::MAX` keys or more, if a key appears more
+    /// than once, or if a name or alias is claimed twice.
+    pub(crate) fn new(keys: &[&'static K]) -> Self {
+        let kind = K::KIND;
+        assert!(keys.len() < (u32::MAX as usize), "too many {kind} keys");
+
+        let mut keys: Box<[&'static K]> = keys.into();
+        keys.sort_unstable_by_key(|k| k.path());
+
+        keys.iter()
+            .enumerate()
+            .for_each(|(i, k)| k.slot().store(i as u32));
+        keys.iter().enumerate().for_each(|(i, k)| {
+            assert!(
+                k.slot().load() == (i as u32),
+                "{kind} key `{}` shares its slot with another key",
+                k.path()
+            );
+        });
+
+        let mut names = AHashMap::with_capacity(keys.len());
+        for (i, k) in keys.iter().enumerate() {
+            for name in std::iter::once(k.path()).chain(k.aliases().iter().copied()) {
+                if let Some(prev) = names.insert(name, i as u32) {
+                    let other = keys[prev as usize].path();
+                    if other == k.path() {
+                        panic!("duplicate {kind} name `{name}`");
+                    }
+                    panic!(
+                        "{kind} name `{name}` is claimed by both `{other}` and `{}`",
+                        k.path()
+                    );
+                }
+            }
+        }
+
+        Self { keys, names }
+    }
+
+    /// The index of the key named or aliased `name`.
+    #[inline]
+    pub(crate) fn find(&self, name: &str) -> Option<u32> {
+        self.names.get(name).copied()
     }
 }

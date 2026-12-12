@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-use crate::{Native, Shape, shape::Describes};
+use crate::{HasMeta, Native, Shape, shape::Describes};
 
 /// The repr at `row` of a converted run does not convert to a valid value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -17,7 +17,7 @@ pub struct ConvertError {
 /// - When `IDENTITY` is true, `Repr` is `Value`, and `to_repr` and
 ///   `from_repr` return their argument unchanged.
 pub unsafe trait Repr {
-    type Value: Copy + 'static;
+    type Value: HasMeta;
     type Repr: Copy + 'static;
     type Error;
     const IDENTITY: bool;
@@ -77,7 +77,7 @@ pub struct Converted<T, R>(PhantomData<fn() -> (T, R)>);
 // SAFETY: `R::SHAPE` describes `R`, and `IDENTITY` is false.
 unsafe impl<T, R> Repr for Converted<T, R>
 where
-    T: Copy + 'static + TryFrom<R>,
+    T: HasMeta + TryFrom<R>,
     R: Native + From<T>,
 {
     type Value = T;
@@ -111,17 +111,21 @@ impl Conversion {
     pub const fn of<R: Repr>() -> Option<Self> {
         match R::IDENTITY {
             true => None,
-            false => Some(Self { into_repr: to_repr::<R>, from_repr: from_repr::<R> }),
+            false => Some(Self {
+                into_repr: to_repr::<R>,
+                from_repr: from_repr::<R>,
+            }),
         }
     }
 
-    /// Writes the repr of each of `n` values at `src` to `dst`.
+    /// Writes the repr of each of `n` values at `src` to `dst`. Neither run
+    /// needs to be aligned.
     ///
     /// # Safety
-    /// - `src` points to `n` valid, aligned values of this conversion's
+    /// - `src` points to `n` valid values of this conversion's
     ///   `Repr::Value`.
-    /// - `dst` points to `n` aligned slots of its `Repr::Repr`, writable and
-    ///   disjoint from `src`.
+    /// - `dst` points to `n` slots of its `Repr::Repr`, writable and disjoint
+    ///   from `src`.
     #[inline]
     pub unsafe fn to_repr(&self, src: *const u8, dst: *mut u8, n: usize) {
         unsafe { (self.into_repr)(src, dst, n) }
@@ -129,15 +133,20 @@ impl Conversion {
 
     /// Writes the value of each of `n` reprs at `src` to `dst`, stopping at
     /// the first repr that does not convert. On failure, the rows of `dst`
-    /// before `row` hold values and the rest hold nothing.
+    /// before `row` hold values and the rest hold nothing. Neither run needs
+    /// to be aligned.
     ///
     /// # Safety
-    /// - `src` points to `n` valid, aligned values of this conversion's
-    ///   `Repr::Repr`.
-    /// - `dst` points to `n` aligned slots of its `Repr::Value`, writable and
-    ///   disjoint from `src`.
+    /// - `src` points to `n` valid values of this conversion's `Repr::Repr`.
+    /// - `dst` points to `n` slots of its `Repr::Value`, writable and disjoint
+    ///   from `src`.
     #[inline]
-    pub unsafe fn from_repr(&self, src: *const u8, dst: *mut u8, n: usize) -> Result<(), ConvertError> {
+    pub unsafe fn from_repr(
+        &self,
+        src: *const u8,
+        dst: *mut u8,
+        n: usize,
+    ) -> Result<(), ConvertError> {
         unsafe { (self.from_repr)(src, dst, n) }
     }
 }
@@ -148,7 +157,10 @@ unsafe fn to_repr<R: Repr>(src: *const u8, dst: *mut u8, n: usize) {
     let (src, dst) = (src.cast::<R::Value>(), dst.cast::<R::Repr>());
     for row in 0..n {
         // SAFETY: row `i` is within both runs, per the caller.
-        unsafe { dst.add(row).write(R::into_repr(src.add(row).read())) };
+        unsafe {
+            dst.add(row)
+                .write_unaligned(R::into_repr(src.add(row).read_unaligned()))
+        };
     }
 }
 
@@ -158,8 +170,9 @@ unsafe fn from_repr<R: Repr>(src: *const u8, dst: *mut u8, n: usize) -> Result<(
     let (src, dst) = (src.cast::<R::Repr>(), dst.cast::<R::Value>());
     for row in 0..n {
         // SAFETY: row `i` is within both runs, per the caller.
-        let value = R::from_repr(unsafe { src.add(row).read() }).map_err(|_| ConvertError { row })?;
-        unsafe { dst.add(row).write(value) };
+        let value = R::from_repr(unsafe { src.add(row).read_unaligned() })
+            .map_err(|_| ConvertError { row })?;
+        unsafe { dst.add(row).write_unaligned(value) };
     }
     Ok(())
 }

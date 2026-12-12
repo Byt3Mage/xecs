@@ -4,34 +4,34 @@ use crate::{
     Component, component,
     id::Id,
     query::access::{AccessError, AccessSet},
-    table::Table,
+    archetype::Archetype,
 };
 
 /// Data a query fetches for each matched row.
 ///
 /// # Safety
 /// - `access` reports every component the term reads or writes.
-/// - `resolve` returns `Some` only for tables holding everything the term
-///   needs, and the state it returns is valid for that table.
+/// - `resolve` returns `Some` only for archetypes holding everything the term
+///   needs, and the state it returns is valid for that archetype.
 /// - `fetch_row` produces references only to data `access` reports, with
 ///   matching mutability.
 pub unsafe trait QueryData {
     type Value<'a>;
-    /// Resolved once when a table is matched, such as column indices.
+    /// Resolved once when an archetype is matched, such as column indices.
     type State: Copy;
     /// Built from `State` at the start of each run, such as column pointers.
     type Fetch: Copy;
 
     fn access(access: &mut AccessSet) -> Result<(), AccessError>;
 
-    fn resolve(table: &Table) -> Option<Self::State>;
+    fn resolve(archetype: &Archetype) -> Option<Self::State>;
 
     /// # Safety
-    /// `state` was resolved for `table`.
-    unsafe fn fetch(state: Self::State, table: &Table) -> Self::Fetch;
+    /// `state` was resolved for `archetype`.
+    unsafe fn fetch(state: Self::State, archetype: &Archetype) -> Self::Fetch;
 
     /// # Safety
-    /// - `fetch` was built for a table that is unchanged and has more than
+    /// - `fetch` was built for an archetype that is unchanged and has more than
     ///   `row` rows.
     /// - The caller holds the access `access` reports for `'a`.
     unsafe fn fetch_row<'a>(fetch: Self::Fetch, row: usize) -> Self::Value<'a>;
@@ -43,7 +43,7 @@ pub unsafe trait QueryData {
 /// `access` reports no writes.
 pub unsafe trait ReadOnlyData: QueryData {}
 
-/// Query data that can be handed out as slices over a whole table.
+/// Query data that can be handed out as slices over a whole archetype.
 ///
 /// # Safety
 /// `slice` produces references only to data `access` reports, with matching
@@ -52,7 +52,7 @@ pub unsafe trait SliceData: QueryData {
     type Slice<'a>;
 
     /// # Safety
-    /// - `fetch` was built for a table that is unchanged and has exactly
+    /// - `fetch` was built for an archetype that is unchanged and has exactly
     ///   `len` rows, with `len > 0`.
     /// - The caller holds the access `access` reports for `'a`.
     unsafe fn slice<'a>(fetch: Self::Fetch, len: usize) -> Self::Slice<'a>;
@@ -70,13 +70,13 @@ const fn assert_sized<K: Component>() {
     };
 }
 
-/// Column index of `K` in `table`.
+/// Column index of `K` in `archetype`.
 #[inline]
-fn column_of<K: Component>(table: &Table) -> Option<u32> {
-    table.column_index(component::id::<K>())
+fn column_of<K: Component>(archetype: &Archetype) -> Option<u32> {
+    archetype.column_index(component::id::<K>())
 }
 
-// SAFETY: reads `K`'s column, which `resolve` found in the table.
+// SAFETY: reads `K`'s column, which `resolve` found in the archetype.
 unsafe impl<K: Component> QueryData for &K {
     type Value<'a> = &'a K::Data;
     type State = u32;
@@ -88,13 +88,13 @@ unsafe impl<K: Component> QueryData for &K {
     }
 
     #[inline]
-    fn resolve(table: &Table) -> Option<Self::State> {
-        column_of::<K>(table)
+    fn resolve(archetype: &Archetype) -> Option<Self::State> {
+        column_of::<K>(archetype)
     }
 
     #[inline(always)]
-    unsafe fn fetch(col: Self::State, table: &Table) -> Self::Fetch {
-        table.column_ptr(col).cast()
+    unsafe fn fetch(col: Self::State, archetype: &Archetype) -> Self::Fetch {
+        archetype.column_ptr(col).cast()
     }
 
     #[inline(always)]
@@ -118,7 +118,7 @@ unsafe impl<K: Component> SliceData for &K {
     }
 }
 
-// SAFETY: writes `K`'s column, which `resolve` found in the table.
+// SAFETY: writes `K`'s column, which `resolve` found in the archetype.
 unsafe impl<K: Component> QueryData for &mut K {
     type Value<'a> = &'a mut K::Data;
     type State = u32;
@@ -130,13 +130,13 @@ unsafe impl<K: Component> QueryData for &mut K {
     }
 
     #[inline]
-    fn resolve(table: &Table) -> Option<Self::State> {
-        column_of::<K>(table)
+    fn resolve(archetype: &Archetype) -> Option<Self::State> {
+        column_of::<K>(archetype)
     }
 
     #[inline(always)]
-    unsafe fn fetch(col: Self::State, table: &Table) -> Self::Fetch {
-        table.column_ptr(col).cast()
+    unsafe fn fetch(col: Self::State, archetype: &Archetype) -> Self::Fetch {
+        archetype.column_ptr(col).cast()
     }
 
     #[inline(always)]
@@ -158,7 +158,7 @@ unsafe impl<K: Component> SliceData for &mut K {
     }
 }
 
-// SAFETY: reads the table's id array, which every table has.
+// SAFETY: reads the archetype's id array, which every archetype has.
 unsafe impl QueryData for Id {
     type Value<'a> = Id;
     type State = ();
@@ -169,13 +169,13 @@ unsafe impl QueryData for Id {
     }
 
     #[inline]
-    fn resolve(_: &Table) -> Option<Self::State> {
+    fn resolve(_: &Archetype) -> Option<Self::State> {
         Some(())
     }
 
     #[inline(always)]
-    unsafe fn fetch(_: Self::State, table: &Table) -> Self::Fetch {
-        NonNull::from(table.ids()).cast()
+    unsafe fn fetch(_: Self::State, archetype: &Archetype) -> Self::Fetch {
+        NonNull::from(archetype.ids()).cast()
     }
 
     #[inline(always)]
@@ -188,13 +188,13 @@ unsafe impl QueryData for Id {
 // SAFETY: only reads.
 unsafe impl ReadOnlyData for Id {}
 
-// SAFETY: a slice over the table's id array, read-only.
+// SAFETY: a slice over the archetype's id array, read-only.
 unsafe impl SliceData for Id {
     type Slice<'a> = &'a [Id];
 
     #[inline(always)]
     unsafe fn slice<'a>(fetch: Self::Fetch, len: usize) -> Self::Slice<'a> {
-        // SAFETY: the table has `len` ids.
+        // SAFETY: the archetype has `len` ids.
         unsafe { std::slice::from_raw_parts(fetch.as_ptr(), len) }
     }
 }
@@ -210,14 +210,14 @@ unsafe impl<T: QueryData> QueryData for Option<T> {
     }
 
     #[inline]
-    fn resolve(table: &Table) -> Option<Self::State> {
-        Some(T::resolve(table))
+    fn resolve(archetype: &Archetype) -> Option<Self::State> {
+        Some(T::resolve(archetype))
     }
 
     #[inline(always)]
-    unsafe fn fetch(state: Self::State, table: &Table) -> Self::Fetch {
-        // SAFETY: an inner state was resolved for `table`.
-        state.map(|s| unsafe { T::fetch(s, table) })
+    unsafe fn fetch(state: Self::State, archetype: &Archetype) -> Self::Fetch {
+        // SAFETY: an inner state was resolved for `archetype`.
+        state.map(|s| unsafe { T::fetch(s, archetype) })
     }
 
     #[inline(always)]
@@ -256,16 +256,16 @@ macro_rules! impl_tuple {
             }
 
             #[inline]
-            fn resolve(table: &Table) -> Option<Self::State> {
-                Some(($($T::resolve(table)?,)+))
+            fn resolve(archetype: &Archetype) -> Option<Self::State> {
+                Some(($($T::resolve(archetype)?,)+))
             }
 
             #[inline(always)]
-            unsafe fn fetch(state: Self::State, table: &Table) -> Self::Fetch {
+            unsafe fn fetch(state: Self::State, archetype: &Archetype) -> Self::Fetch {
                 #[allow(non_snake_case)]
                 let ($($T,)+) = state;
-                // SAFETY: each member's state was resolved for `table`.
-                unsafe { ($($T::fetch($T, table),)+) }
+                // SAFETY: each member's state was resolved for `archetype`.
+                unsafe { ($($T::fetch($T, archetype),)+) }
             }
 
             #[inline(always)]

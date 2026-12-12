@@ -1,36 +1,36 @@
 use std::marker::PhantomData;
 
-use crate::{bundle::ColumnSet, table::Table};
+use crate::{ComponentTuple, archetype::Archetype};
 
-/// A condition on a table's signature, checked once when the table is matched.
+/// A condition on an archetype's signature, checked once when the archetype is matched.
 pub trait QueryFilter: 'static {
-    fn matches(table: &Table) -> bool;
+    fn matches(archetype: &Archetype) -> bool;
 }
 
 impl QueryFilter for () {
     #[inline]
-    fn matches(_: &Table) -> bool {
+    fn matches(_: &Archetype) -> bool {
         true
     }
 }
 
-/// Matches tables holding every component of `S`.
-pub struct With<S: ColumnSet>(PhantomData<fn() -> S>);
+/// Matches archetypes holding every component of `S`.
+pub struct With<S: ComponentTuple>(PhantomData<fn() -> S>);
 
-impl<S: ColumnSet> QueryFilter for With<S> {
+impl<S: ComponentTuple> QueryFilter for With<S> {
     #[inline]
-    fn matches(table: &Table) -> bool {
-        S::KEYS.iter().all(|k| table.sig.has_id(&k.id()))
+    fn matches(archetype: &Archetype) -> bool {
+        S::KEYS.iter().all(|k| archetype.sig.has_id(&k.id()))
     }
 }
 
-/// Matches tables holding no component of `S`.
-pub struct Without<S: ColumnSet>(PhantomData<fn() -> S>);
+/// Matches archetypes holding no component of `S`.
+pub struct Without<S: ComponentTuple>(PhantomData<fn() -> S>);
 
-impl<S: ColumnSet> QueryFilter for Without<S> {
+impl<S: ComponentTuple> QueryFilter for Without<S> {
     #[inline]
-    fn matches(table: &Table) -> bool {
-        !S::KEYS.iter().any(|k| table.sig.has_id(&k.id()))
+    fn matches(archetype: &Archetype) -> bool {
+        !S::KEYS.iter().any(|k| archetype.sig.has_id(&k.id()))
     }
 }
 
@@ -38,8 +38,8 @@ macro_rules! impl_tuple {
     ($($F:ident),+) => {
         impl<$($F: QueryFilter),+> QueryFilter for ($($F,)+) {
             #[inline]
-            fn matches(table: &Table) -> bool {
-                true $(&& $F::matches(table))+
+            fn matches(archetype: &Archetype) -> bool {
+                true $(&& $F::matches(archetype))+
             }
         }
     };

@@ -1,6 +1,6 @@
 use std::{alloc::Layout, mem::offset_of};
 
-use crate::Id;
+use crate::{HasMeta, Id};
 
 /// The layout of a value: its size, alignment and structure.
 ///
@@ -79,7 +79,11 @@ pub struct Field {
 impl Field {
     #[inline]
     pub const fn new(name: &'static str, offset: usize, shape: &'static Shape) -> Self {
-        Self { name, offset, shape }
+        Self {
+            name,
+            offset,
+            shape,
+        }
     }
 }
 
@@ -95,7 +99,11 @@ pub struct Variant {
 impl Variant {
     #[inline]
     pub const fn new(name: &'static str, value: u64, fields: &'static [Field]) -> Self {
-        Self { name, value, fields }
+        Self {
+            name,
+            value,
+            fields,
+        }
     }
 }
 
@@ -120,8 +128,15 @@ impl Shape {
         Self {
             layout,
             kind,
-            flags: Flags { dense: true, validated, has_ids },
-            fingerprint: Fingerprint { logical: code, physical: code },
+            flags: Flags {
+                dense: true,
+                validated,
+                has_ids,
+            },
+            fingerprint: Fingerprint {
+                logical: code,
+                physical: code,
+            },
         }
     }
 
@@ -133,8 +148,16 @@ impl Shape {
         };
 
         let fingerprint = Fingerprint {
-            logical: Fnv::new().u8(ARRAY).u64(elem.fingerprint.logical).usize(len).finish(),
-            physical: Fnv::new().u8(ARRAY).u64(elem.fingerprint.physical).usize(len).finish(),
+            logical: Fnv::new()
+                .u8(ARRAY)
+                .u64(elem.fingerprint.logical)
+                .usize(len)
+                .finish(),
+            physical: Fnv::new()
+                .u8(ARRAY)
+                .u64(elem.fingerprint.physical)
+                .usize(len)
+                .finish(),
         };
 
         Self {
@@ -155,7 +178,11 @@ impl Shape {
         let layout = value_layout(size, align);
         check_fields(size, align, 0, fields);
 
-        let mut flags = Flags { dense: true, validated: false, has_ids: false };
+        let mut flags = Flags {
+            dense: true,
+            validated: false,
+            has_ids: false,
+        };
         let covered = merge_fields(&mut flags, fields);
         flags.dense = flags.dense && (covered == size);
 
@@ -220,8 +247,15 @@ impl Shape {
             Tag::U64 => u64::MAX,
         };
 
-        let mut flags = Flags { dense: true, validated: true, has_ids: false };
-        let mut sums = Fingerprint { logical: 0, physical: 0 };
+        let mut flags = Flags {
+            dense: true,
+            validated: true,
+            has_ids: false,
+        };
+        let mut sums = Fingerprint {
+            logical: 0,
+            physical: 0,
+        };
         let mut i = 0;
         while i < variants.len() {
             let v = &variants[i];
@@ -320,6 +354,59 @@ impl Shape {
         self.flags.has_ids
     }
 
+    /// Checks that `bytes`, one value of this shape, form a valid value:
+    /// `bytes` has a length that is the same as the shape size. every
+    /// `Bool` is 0 or 1, every `Id` has a non-zero version, and every
+    /// union tag selects a variant, whose fields are checked in turn.
+    pub fn validate(&self, bytes: &[u8]) -> Result<(), InvalidValue> {
+        let exp = self.size();
+        let got = bytes.len();
+
+        if exp != got {
+            return Err(InvalidValue::SizeMismatch { exp, got });
+        }
+
+        self.validate_at(bytes, 0)
+    }
+
+    /// Checks the value of this shape at offset `at` of `bytes`.
+    fn validate_at(&self, bytes: &[u8], at: usize) -> Result<(), InvalidValue> {
+        if !self.flags.validated {
+            return Ok(());
+        }
+
+        match &self.kind {
+            Kind::Bool => {
+                if bytes[at] > 1 {
+                    return Err(InvalidValue::InvalidOffset(at));
+                }
+            }
+            Kind::Id => {
+                let version = at + offset_of!(Id, version);
+                if read_uint(bytes, version, 4) == 0 {
+                    return Err(InvalidValue::InvalidOffset(version));
+                }
+            }
+            Kind::Array(elem, len) => {
+                for i in 0..*len {
+                    elem.validate_at(bytes, at + (i * elem.size()))?;
+                }
+            }
+            Kind::Struct(fields) => validate_fields(fields, bytes, at)?,
+            Kind::Union(tag, variants) => {
+                let value = read_uint(bytes, at, tag.size());
+                let variant = variants
+                    .iter()
+                    .find(|v| v.value == value)
+                    .ok_or(InvalidValue::InvalidOffset(at))?;
+                validate_fields(variant.fields, bytes, at)?;
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
     #[inline]
     pub const fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
@@ -344,7 +431,9 @@ impl Shape {
                     && (a.len() == b.len())
                     && a.iter().all(|v| {
                         b.iter().any(|w| {
-                            (v.name == w.name) && (v.value == w.value) && fields_physically_eq(v.fields, w.fields)
+                            (v.name == w.name)
+                                && (v.value == w.value)
+                                && fields_physically_eq(v.fields, w.fields)
                         })
                     })
             }
@@ -429,7 +518,10 @@ impl Fnv {
 /// Per-field hashes summed, so that field order does not matter. Names
 /// within one parent are distinct, so no two terms cancel.
 const fn field_sums(fields: &'static [Field]) -> Fingerprint {
-    let mut sums = Fingerprint { logical: 0, physical: 0 };
+    let mut sums = Fingerprint {
+        logical: 0,
+        physical: 0,
+    };
     let mut i = 0;
     while i < fields.len() {
         let f = &fields[i];
@@ -449,8 +541,9 @@ const fn field_sums(fields: &'static [Field]) -> Fingerprint {
 fn fields_physically_eq(a: &[Field], b: &[Field]) -> bool {
     (a.len() == b.len())
         && a.iter().all(|f| {
-            b.iter()
-                .any(|g| (f.name == g.name) && (f.offset == g.offset) && f.shape.physically_eq(g.shape))
+            b.iter().any(|g| {
+                (f.name == g.name) && (f.offset == g.offset) && f.shape.physically_eq(g.shape)
+            })
         })
 }
 /// The layout of a value of `size` bytes aligned to `align`.
@@ -500,7 +593,8 @@ const fn check_fields(size: usize, align: usize, start: usize, fields: &'static 
                 panic!("fields share a name");
             }
             let empty = (f.shape.size() == 0) || (g.shape.size() == 0);
-            let disjoint = ((f.offset + f.shape.size()) <= g.offset) || ((g.offset + g.shape.size()) <= f.offset);
+            let disjoint = ((f.offset + f.shape.size()) <= g.offset)
+                || ((g.offset + g.shape.size()) <= f.offset);
             if !(empty || disjoint) {
                 panic!("fields overlap");
             }
@@ -523,6 +617,32 @@ const fn str_eq(a: &str, b: &str) -> bool {
         i += 1;
     }
     true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidValue {
+    #[error("expected shape size {exp}, got bytes length {got}")]
+    SizeMismatch { exp: usize, got: usize },
+    #[error("the leaf or union tag at byte {0} is out of range")]
+    InvalidOffset(usize),
+}
+
+/// Checks each of `fields`, at offsets past `at`.
+fn validate_fields(fields: &[Field], bytes: &[u8], at: usize) -> Result<(), InvalidValue> {
+    fields
+        .iter()
+        .try_for_each(|f| f.shape.validate_at(bytes, at + f.offset))
+}
+
+/// The native-endian unsigned integer of `size` bytes, at most 8, at `at`.
+fn read_uint(bytes: &[u8], at: usize, size: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    let src = &bytes[at..(at + size)];
+    #[cfg(target_endian = "little")]
+    buf[..size].copy_from_slice(src);
+    #[cfg(target_endian = "big")]
+    buf[(8 - size)..].copy_from_slice(src);
+    u64::from_ne_bytes(buf)
 }
 
 /// Folds the flags of `fields` into `flags`, returning the bytes they cover.
@@ -548,7 +668,7 @@ const fn merge_fields(flags: &mut Flags, fields: &'static [Field]) -> usize {
 ///   offset and shape.
 /// - Every byte that no field covers is padding.
 /// - Every bit pattern that passes `SHAPE`'s validation is a valid `Self`.
-pub unsafe trait Native: Copy + 'static {
+pub unsafe trait Native: HasMeta {
     const SHAPE: &'static Shape;
 }
 
@@ -559,7 +679,7 @@ pub unsafe trait Native: Copy + 'static {
 /// `SHAPE` describes `Target` under the same obligations as
 /// [`Native::SHAPE`] describes `Self`.
 pub unsafe trait Describes {
-    type Target: Copy + 'static;
+    type Target: HasMeta;
     const SHAPE: &'static Shape;
 }
 
@@ -619,4 +739,13 @@ native_tuple!((0, A), (1, B), (2, C), (3, D));
 native_tuple!((0, A), (1, B), (2, C), (3, D), (4, E));
 native_tuple!((0, A), (1, B), (2, C), (3, D), (4, E), (5, F));
 native_tuple!((0, A), (1, B), (2, C), (3, D), (4, E), (5, F), (6, G));
-native_tuple!((0, A), (1, B), (2, C), (3, D), (4, E), (5, F), (6, G), (7, H));
+native_tuple!(
+    (0, A),
+    (1, B),
+    (2, C),
+    (3, D),
+    (4, E),
+    (5, F),
+    (6, G),
+    (7, H)
+);

@@ -3,10 +3,11 @@ use core::num::NonZeroU32;
 pub(crate) mod allocator;
 
 /// Packed 64-bit identifier.
-/// 
+///
 /// Layout (MSB → LSB): \[version: 32][index: 32\]
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C, align(8))]
+#[must_use]
 pub struct Id {
     pub index: u32,
     pub version: NonZeroU32,
@@ -22,13 +23,10 @@ impl Id {
     }
 
     #[inline(always)]
-    pub(crate) const fn next_version(self) -> Self {
-        Self {
-            index: self.index,
-            version: match NonZeroU32::new(self.version.get().wrapping_add(1)) {
-                Some(v) => v,
-                None => NonZeroU32::MIN,
-            },
+    pub(crate) const fn next_version(self) -> NonZeroU32 {
+        match NonZeroU32::new(self.version.get().wrapping_add(1)) {
+            Some(v) => v,
+            None => NonZeroU32::MIN,
         }
     }
 
@@ -43,7 +41,10 @@ impl Id {
     #[inline(always)]
     pub const fn from_bits(bits: u64) -> Option<Self> {
         match NonZeroU32::new((bits >> 32) as u32) {
-            Some(version) => Some(Self { index: (bits as u32), version }),
+            Some(version) => Some(Self {
+                index: (bits as u32),
+                version,
+            }),
             None => None,
         }
     }

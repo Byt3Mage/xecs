@@ -1,21 +1,13 @@
-use std::rc::Rc;
-
 use crate::component::ComponentId;
 
 /// Sorted and deduped list of component ids.
-#[derive(Debug, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Signature(Rc<[ComponentId]>);
+pub struct Signature(Box<[ComponentId]>);
 
 impl std::fmt::Display for Signature {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self.0)
-    }
-}
-
-impl Clone for Signature {
-    fn clone(&self) -> Self {
-        Self(Rc::clone(&self.0))
     }
 }
 

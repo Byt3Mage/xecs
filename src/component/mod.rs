@@ -1,19 +1,14 @@
-use std::{
-    borrow::Cow,
-    sync::{LazyLock, mpsc::Iter},
-};
-
-use ahash::AHashMap;
+use std::{borrow::Cow, sync::LazyLock};
 
 use crate::{
     Shape,
+    archetypes::{ArchetypeId, ArchetypeList},
     id::allocator::IdRecord,
     macros::declare_id,
     memory::RowLayout,
     repr::{Conversion, Repr},
-    table_storage::{TableId, Tables},
     type_meta::{HasMeta, TypeMeta},
-    utils::KeySlot,
+    utils::{KeySlot, StaticKey, Statics},
 };
 
 pub mod registry;
@@ -33,7 +28,11 @@ pub struct ComponentKey {
 
 impl ComponentKey {
     #[inline]
-    pub const fn new<R: Repr>(slot: &'static KeySlot, path: &'static str, aliases: &'static [&'static str]) -> Self {
+    pub const fn new<R: Repr>(
+        slot: &'static KeySlot,
+        path: &'static str,
+        aliases: &'static [&'static str],
+    ) -> Self {
         Self {
             slot,
             path,
@@ -44,7 +43,7 @@ impl ComponentKey {
         }
     }
 
-    /// The component's id, identical in every world.
+    /// The component's id, identical in every `Ecs`.
     ///
     /// # Panics
     /// Panics if this key is not in `STATIC_COMPONENTS`.
@@ -111,27 +110,6 @@ impl ComponentKey {
     /// `static_components` assigns one id per distinct path and rejects keys
     /// sharing a slot, so distinct paths are exactly distinct ids.
     pub const fn find_repeated(keys: &[&'static ComponentKey]) -> Option<&'static str> {
-        #[inline]
-        const fn str_eq(a: &str, b: &str) -> bool {
-            let a = a.as_bytes();
-            let b = b.as_bytes();
-
-            if a.len() != b.len() {
-                return false;
-            }
-
-            let mut i = 0;
-
-            while i < a.len() {
-                if a[i] != b[i] {
-                    return false;
-                }
-                i += 1;
-            }
-
-            true
-        }
-
         let mut i = 0;
 
         while i < keys.len() {
@@ -148,6 +126,27 @@ impl ComponentKey {
     }
 }
 
+/// Whether `a` and `b` hold the same bytes.
+const fn str_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+
+    if a.len() != b.len() {
+        return false;
+    }
+
+    let mut i = 0;
+
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+
+    true
+}
+
 impl std::fmt::Display for ComponentKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}({})", self.id(), self.path())
@@ -157,47 +156,29 @@ impl std::fmt::Display for ComponentKey {
 #[linkme::distributed_slice]
 pub static COMPONENT_KEYS: [&'static ComponentKey];
 
-/// Static components sorted by name, with every name and alias mapped to
-/// its component.
-struct Statics {
-    keys: Box<[&'static ComponentKey]>,
-    names: AHashMap<&'static str, ComponentId>,
+fn statics() -> &'static Statics<ComponentKey> {
+    static STATICS: LazyLock<Statics<ComponentKey>> =
+        LazyLock::new(|| Statics::new(&COMPONENT_KEYS));
+    &STATICS
 }
 
-fn statics() -> &'static Statics {
-    static STATICS: LazyLock<Statics> = LazyLock::new(|| {
-        assert!(COMPONENT_KEYS.len() < u32::MAX as usize, "too many component keys");
+impl StaticKey for ComponentKey {
+    const KIND: &'static str = "component";
 
-        let mut keys: Box<_> = COMPONENT_KEYS.iter().copied().collect();
-        keys.sort_unstable_by_key(|k| k.path);
+    #[inline]
+    fn slot(&self) -> &KeySlot {
+        self.slot
+    }
 
-        keys.iter().enumerate().for_each(|(i, k)| k.slot.store(i as u32));
-        keys.iter().enumerate().for_each(|(i, k)| {
-            assert!(
-                k.slot.load() == (i as u32),
-                "component key `{}` shares its slot with another key",
-                k.path
-            );
-        });
+    #[inline]
+    fn path(&self) -> &'static str {
+        self.path
+    }
 
-        let mut names = AHashMap::with_capacity(keys.len());
-        for (i, k) in keys.iter().enumerate() {
-            // SAFETY: `i` is below `u32::MAX`, asserted above.
-            let id = unsafe { ComponentId::new_unchecked(i as u32) };
-            for name in core::iter::once(k.path).chain(k.aliases.iter().copied()) {
-                if let Some(prev) = names.insert(name, id) {
-                    let other = keys[prev.index()].path;
-                    if other == k.path {
-                        panic!("duplicate component name `{name}`");
-                    }
-                    panic!("component name `{name}` is claimed by both `{other}` and `{}`", k.path);
-                }
-            }
-        }
-
-        Statics { keys, names }
-    });
-    &STATICS
+    #[inline]
+    fn aliases(&self) -> &'static [&'static str] {
+        self.aliases
+    }
 }
 
 /// Every static component, sorted by name. A component's id is its index.
@@ -207,7 +188,7 @@ pub fn static_components() -> &'static [&'static ComponentKey] {
 
 /// The static component named or aliased `name`.
 pub fn find_static(name: &str) -> Option<ComponentId> {
-    statics().names.get(name).copied()
+    statics().find(name).and_then(ComponentId::from_raw)
 }
 
 /// A component declared with `schema!`, named by its own type.
@@ -215,7 +196,7 @@ pub fn find_static(name: &str) -> Option<ComponentId> {
 /// # Safety
 /// `KEY` was built by `ComponentKey::new::<Self::Repr>`.
 pub unsafe trait Component: Copy + 'static {
-    /// How the component is stored in tables.
+    /// How the component is stored in archetypes.
     type Data: HasMeta;
     /// How `Data` is moved as bytes.
     type Repr: Repr<Value = Self::Data>;
@@ -240,8 +221,11 @@ pub struct ComponentDesc {
 impl ComponentDesc {
     #[inline]
     pub fn new(name: impl Into<Box<str>>, shape: &'static Shape) -> Self {
-        let mut num = 0;
-        Self { name: name.into(), aliases: Vec::new(), shape }
+        Self {
+            name: name.into(),
+            aliases: Vec::new(),
+            shape,
+        }
     }
 
     /// Adds a former name that resolves to this component.
@@ -257,7 +241,9 @@ impl ComponentDesc {
 pub(crate) fn is_valid_name(name: &str) -> bool {
     name.split("::").all(|segment| {
         let mut chars = segment.chars();
-        chars.next().is_some_and(|c| c.is_ascii_alphabetic() || (c == '_'))
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || (c == '_'))
             && chars.all(|c| c.is_ascii_alphanumeric() || (c == '_'))
     })
 }
@@ -271,8 +257,8 @@ pub struct ComponentInfo {
     pub shape: &'static Shape,
     /// Column values are their own repr, laid out as `shape` describes.
     pub conversion: Option<Conversion>,
-    /// Every table whose signature holds the component, ascending.
-    pub tables: Vec<TableId>,
+    /// Every archetype whose signature holds the component, ascending.
+    pub archetypes: Vec<ArchetypeId>,
 }
 
 impl ComponentInfo {
@@ -283,7 +269,7 @@ impl ComponentInfo {
             row: RowLayout::new(key.meta.layout),
             shape: key.shape,
             conversion: key.conversion(),
-            tables: vec![],
+            archetypes: vec![],
         }
     }
 
@@ -294,35 +280,55 @@ impl ComponentInfo {
             row: RowLayout::new(shape.layout()),
             shape,
             conversion: None,
-            tables: vec![],
+            archetypes: vec![],
         }
     }
 
-    pub(crate) fn insert_table(&mut self, table: TableId) {
-        if let Err(pos) = self.tables.binary_search(&table) {
-            self.tables.insert(pos, table);
+    pub(crate) fn insert_archetype(&mut self, archetype: ArchetypeId) {
+        if let Err(pos) = self.archetypes.binary_search(&archetype) {
+            self.archetypes.insert(pos, archetype);
         }
     }
 }
 
-/// The value of `comp` at `r`, or `None` when `r`'s table lacks it.
+/// The value of `comp` at `r`, or `None` when `r`'s archetype lacks it.
 /// Fails to compile for zero-sized `T`: tags hold no value.
 ///
 /// # Safety
 /// `r` is live, and `comp` stores values of `T`.
 #[inline(always)]
-pub(crate) unsafe fn get<T>(tables: &Tables, r: IdRecord, comp: ComponentId) -> Option<&T> {
+pub(crate) unsafe fn get<T>(
+    archetypes: &ArchetypeList,
+    r: IdRecord,
+    comp: ComponentId,
+) -> Option<&T> {
     const { assert!(size_of::<T>() > 0, "tags hold no value") };
-    Some(unsafe { tables[r.table].column_of(comp)?.row(r.row).cast().as_ref() })
+    Some(unsafe {
+        archetypes[r.archetype]
+            .column_of(comp)?
+            .row(r.row)
+            .cast()
+            .as_ref()
+    })
 }
 
-/// The value of `comp` at `r`, or `None` when `r`'s table lacks it.
+/// The value of `comp` at `r`, or `None` when `r`'s archetype lacks it.
 /// Fails to compile for zero-sized `T`: tags hold no value.
 ///
 /// # Safety
 /// `r` is live, `comp` stores values of `T`, and nothing else borrows the value.
 #[inline(always)]
-pub(crate) unsafe fn get_mut<T>(tables: &mut Tables, r: IdRecord, comp: ComponentId) -> Option<&mut T> {
+pub(crate) unsafe fn get_mut<T>(
+    archetypes: &mut ArchetypeList,
+    r: IdRecord,
+    comp: ComponentId,
+) -> Option<&mut T> {
     const { assert!(size_of::<T>() > 0, "tags hold no value") };
-    Some(unsafe { tables[r.table].column_of(comp)?.row(r.row).cast().as_mut() })
+    Some(unsafe {
+        archetypes[r.archetype]
+            .column_of(comp)?
+            .row(r.row)
+            .cast()
+            .as_mut()
+    })
 }

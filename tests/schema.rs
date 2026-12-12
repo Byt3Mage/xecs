@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{Component, Ecs, Native, bundle, describe, schema, shape::Describes};
+use xecs::{Component, Ecs, Native, Tag, describe, insert, schema, shape::Describes};
 
 describe! { pub Vec3Shape for glam::Vec3 { x: f32, y: f32, z: f32 } }
 
@@ -43,15 +43,22 @@ fn tags_have_an_empty_shape() {
 }
 
 #[test]
+fn tags_are_their_own_value() {
+    let value: <Player as Component>::Data = <Player as Tag>::VALUE;
+    assert_eq!(value, Player);
+    assert_eq!(Player::KEY.meta().layout.size(), 0);
+}
+
+#[test]
 fn foreign_data_is_stored_directly() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
 
-    let a = ecs.create(bundle!(
+    let a = insert!(ecs, {
         Health: 10.0,
         Velocity: glam::Vec3::new(1.0, 2.0, 3.0),
         Facing: glam::Vec3A::X,
         Player,
-    ))?;
+    })?;
 
     assert_eq!(*ecs.get::<Velocity>(a)?, glam::Vec3::new(1.0, 2.0, 3.0));
     assert_eq!(*ecs.get::<Facing>(a)?, glam::Vec3A::X);
@@ -113,7 +120,10 @@ fn names_and_aliases_resolve() {
     assert_eq!(ecs.find_component("test::schema::Ward"), Some(ward));
     assert_eq!(ecs.find_component("test::schema::Shield"), Some(ward));
     assert_eq!(ecs.find_component("test::old::Guard"), Some(ward));
-    assert_eq!(ecs.find_component("test::schema::Health"), Some(Health::KEY.id()));
+    assert_eq!(
+        ecs.find_component("test::schema::Health"),
+        Some(Health::KEY.id())
+    );
     assert_eq!(ecs.find_component("test::schema::Missing"), None);
 }
 

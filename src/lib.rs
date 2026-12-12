@@ -1,33 +1,32 @@
 extern crate self as xecs;
 
-mod bundle;
+mod archetype;
+mod archetypes;
 mod component;
-mod data_structures;
 mod ecs;
-mod error;
 mod id;
 mod macros;
 mod memory;
 mod opt;
 mod query;
-mod relation;
 pub mod repr;
+mod row;
+mod set;
 pub mod shape;
 mod table;
-mod table_storage;
 mod type_meta;
 mod utils;
 
 #[doc(hidden)]
 pub use linkme as __linkme;
 
-pub use bundle::{Bundle, ComponentSet, DefaultSet, Field};
+#[doc(hidden)]
+pub use archetype::TableData;
 pub use component::{
     COMPONENT_KEYS, Component, ComponentDesc, ComponentId, ComponentInfo, ComponentKey, DataOf,
     registry::RegisterError, signature::Signature, static_components,
 };
 pub use ecs::{Ecs, EcsGetError};
-pub use error::{EcsResult, Error, NoComponent, NoRelation};
 pub use id::{
     Id,
     allocator::{IdsExhausted, NotAlive},
@@ -39,8 +38,17 @@ pub use query::{
     data::{QueryData, ReadOnlyData, SliceData},
     filter::{QueryFilter, With, Without},
 };
-pub use relation::{EdgeFrom, RelateError, Relation, RelationId, RelationKey, STATIC_RELATIONS};
-pub use shape::{Fingerprint, Native, Shape};
+pub use row::{RowBuf, RowError};
+#[doc(hidden)]
+pub use set::SET_KEYS;
+pub use set::{ComponentTuple, SetDef, SetId, SetKey, Tag, ValuesOf};
+pub use shape::{Fingerprint, InvalidValue, Native, Shape};
+pub use table::{
+    ColMut, ColRef, NewTableError, Rows, RowsMut, TableDef, TableError, TableId, TableKey,
+    static_tables,
+};
+#[doc(hidden)]
+pub use table::{TABLE_KEYS, assert_columns};
 pub use type_meta::{HasMeta, TypeMeta};
 pub use utils::KeySlot;
 pub use xecs_macros::Native;

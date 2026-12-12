@@ -15,8 +15,9 @@ unused_must_use = "deny"
 linkme = "0.3.37"
 thiserror = "2.0.20"
 ahash = "0.8.12"
-errset = "0.2.1"
 xecs_macros = {path = "xecs_macros"}
+hashbrown = "0.17.2"
+bitflags = "2.13.2"
 
 [dev-dependencies]
 glam = "0.30"

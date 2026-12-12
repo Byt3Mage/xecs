@@ -1,6 +1,6 @@
 use std::num::NonZeroU32;
 
-use crate::{id::Id, table_storage::TableId};
+use crate::{archetypes::ArchetypeId, id::Id};
 
 /// Error returned if accessing an [IdRecord] fails
 #[derive(thiserror::Error, Debug, Clone, Copy)]
@@ -11,135 +11,231 @@ pub struct NotAlive(pub Id);
 #[error("Id allocator has exhasuted all available ids")]
 pub struct IdsExhausted;
 
+/// Where a live id's row is.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IdRecord {
-    pub(crate) table: TableId,
+    pub(crate) archetype: ArchetypeId,
     pub(crate) row: u32,
 }
 
-struct Entry {
-    id: Id,
-    record: IdRecord,
+bitflags::bitflags! {
+    /// Facts about a live id that operations on it must act on.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct EntryFlags: u8 {
+        /// The id was put into a declared table since it was created. It
+        /// may hold no row in any table.
+        const IN_TABLES = 1;
+    }
 }
 
-/// Sparse set of ids. `dense[..alive]` holds live ids, `dense[alive..]`
-/// holds dead ids awaiting reuse. `sparse` maps an id's index to its
-/// position in `dense`; both always have one slot per id ever created.
+/// The slot of one id index.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    /// The version of the id that holds, or last held, this index. Bumped
+    /// when the id dies, so no handle to a dead id matches a later one.
+    version: NonZeroU32,
+    /// The archetype of the live id's row, or `None` while the index is free.
+    archetype: Option<ArchetypeId>,
+    row: u32,
+    /// Empty while the index is free.
+    flags: EntryFlags,
+}
+
+const _: () = assert!(size_of::<Entry>() == 16);
+
+/// Live ids by index. An id is live when its index's entry has its version
+/// and an archetype. Free indices are kept in `free`, most recently freed
+/// last, and reused before new ones are created.
 pub(crate) struct IdAllocator {
-    sparse: Vec<u32>,
-    dense: Vec<Entry>,
-    alive: u32,
+    entries: Vec<Entry>,
+    free: Vec<u32>,
 }
 
 impl IdAllocator {
     pub(crate) fn new() -> Self {
-        Self { sparse: vec![], dense: vec![], alive: 0 }
+        Self {
+            entries: vec![],
+            free: vec![],
+        }
     }
 
+    /// The entry of `id`, if `id` is live.
+    #[inline(always)]
+    fn entry(&self, id: Id) -> Option<&Entry> {
+        self.entries
+            .get(id.index as usize)
+            .filter(|e| (e.version == id.version) && e.archetype.is_some())
+    }
+
+    /// Where `id`'s row is.
+    #[inline(always)]
+    pub(crate) fn row(&self, id: Id) -> Result<IdRecord, NotAlive> {
+        match self.entry(id) {
+            Some(&Entry {
+                archetype: Some(archetype),
+                row,
+                ..
+            }) => Ok(IdRecord { archetype, row }),
+            _ => Err(NotAlive(id)),
+        }
+    }
+
+    /// Records that the live `id`'s row is at `r`.
     #[inline]
     pub(crate) fn set_location(&mut self, id: Id, r: IdRecord) {
         debug_assert!(self.is_alive(id), "set_location on dead id {id}");
-        self.dense[self.sparse[id.index as usize] as usize].record = r;
+        let entry = &mut self.entries[id.index as usize];
+        entry.archetype = Some(r.archetype);
+        entry.row = r.row;
     }
 
-    /// Returns the [IdRecord] for the [Id].
-    ///
-    /// [Id] must be alive to have a record.
-    pub(crate) fn get(&self, id: Id) -> Result<IdRecord, NotAlive> {
-        self.sparse
-            .get(id.index as usize)
-            .filter(|&&d| d < self.alive)
-            .map(|&d| &self.dense[d as usize])
-            .filter(|e| e.id == id)
-            .map(|e| e.record)
-            .ok_or(NotAlive(id))
+    /// Adds `flags` to the live `id`'s flags.
+    #[inline]
+    pub(crate) fn mark(&mut self, id: Id, flags: EntryFlags) -> Result<(), NotAlive> {
+        let entry = self
+            .entries
+            .get_mut(id.index as usize)
+            .filter(|e| (e.version == id.version) && e.archetype.is_some())
+            .ok_or(NotAlive(id))?;
+        entry.flags |= flags;
+        Ok(())
     }
 
     /// Checks if the [Id] is alive
     #[inline]
     pub fn is_alive(&self, id: Id) -> bool {
-        self.sparse
-            .get(id.index as usize)
-            .is_some_and(|&d| d < self.alive && (self.dense[d as usize].id == id))
-    }
-
-    /// Validates that the [Id] is alive
-    #[inline]
-    pub fn check_alive(&self, id: Id) -> Result<(), NotAlive> {
-        if self.is_alive(id) { Ok(()) } else { Err(NotAlive(id)) }
-    }
-
-    pub(crate) fn remove_id(&mut self, id: Id) {
-        let sparse = id.index as usize;
-
-        let Some(&dense) = self.sparse.get(sparse) else {
-            return;
-        };
-
-        let d = dense as usize;
-
-        // Do nothing entity if already dead or nonexistent.
-        if dense >= self.alive || self.dense[d].id != id {
-            return;
-        }
-
-        self.alive -= 1;
-        self.sparse[sparse] = self.alive;
-        self.dense[d].id = id.next_version();
-
-        // swap last alive entity with removed entity.
-        if dense != self.alive {
-            self.dense.swap(d, self.alive as usize);
-            self.sparse[self.dense[d].id.index as usize] = dense;
-        }
-
-        debug_assert!(!self.is_alive(id), "XECS: IdAllocator corrupted");
+        self.entry(id).is_some()
     }
 
     /// Fails unless `n` more ids can be allocated.
     pub(crate) fn ensure_available(&self, n: u32) -> Result<(), IdsExhausted> {
-        let fresh = (u32::MAX).saturating_sub(self.dense.len() as u32);
-        let available = self.num_dead() + fresh;
-        if n <= available { Ok(()) } else { Err(IdsExhausted) }
+        let fresh = (u32::MAX).saturating_sub(self.entries.len() as u32);
+        let available = (self.free.len() as u32).saturating_add(fresh);
+        if n <= available {
+            Ok(())
+        } else {
+            Err(IdsExhausted)
+        }
     }
 
+    /// Allocates a live id whose row `f` creates.
     pub(crate) fn new_id(&mut self, f: impl FnOnce(Id) -> IdRecord) -> Result<Id, IdsExhausted> {
-        // Recycle id if a free one is available.
-        if let Some(entry) = self.dense.get_mut(self.alive as usize) {
-            entry.record = f(entry.id);
-            self.alive += 1;
-            return Ok(entry.id);
+        if let Some(&index) = self.free.last() {
+            let entry = &mut self.entries[index as usize];
+            let id = Id::new(index, entry.version);
+            let r = f(id);
+            entry.archetype = Some(r.archetype);
+            entry.row = r.row;
+            self.free.pop();
+            return Ok(id);
         }
 
-        let idx = u32::try_from(self.dense.len()).map_err(|_| IdsExhausted)?;
-        let id = Id::new(idx, NonZeroU32::MIN);
-        self.dense.push(Entry { id, record: f(id) });
-        self.sparse.push(self.alive);
-        self.alive += 1;
+        let index = u32::try_from(self.entries.len()).map_err(|_| IdsExhausted)?;
+        let id = Id::new(index, NonZeroU32::MIN);
+        let r = f(id);
+        self.entries.push(Entry {
+            version: id.version,
+            archetype: Some(r.archetype),
+            row: r.row,
+            flags: EntryFlags::empty(),
+        });
         Ok(id)
+    }
+
+    /// Kills `id`, returning where its row was and its flags.
+    pub(crate) fn remove_id(&mut self, id: Id) -> Result<(IdRecord, EntryFlags), NotAlive> {
+        let entry = self
+            .entries
+            .get_mut(id.index as usize)
+            .filter(|e| e.version == id.version)
+            .ok_or(NotAlive(id))?;
+        let archetype = entry.archetype.take().ok_or(NotAlive(id))?;
+        let flags = std::mem::replace(&mut entry.flags, EntryFlags::empty());
+        entry.version = id.next_version();
+        self.free.push(id.index);
+        Ok((
+            IdRecord {
+                archetype,
+                row: entry.row,
+            },
+            flags,
+        ))
     }
 
     #[inline]
     pub fn num_live(&self) -> u32 {
-        self.alive
+        (self.entries.len() - self.free.len()) as u32
     }
 
     #[inline]
     pub fn num_dead(&self) -> u32 {
-        (self.dense.len() as u32) - self.alive
+        self.free.len() as u32
     }
 }
 
-impl std::ops::Index<Id> for IdAllocator {
-    type Output = IdRecord;
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
 
-    fn index(&self, id: Id) -> &Self::Output {
-        self.sparse
-            .get(id.index as usize)
-            .filter(|&&d| d < self.alive)
-            .map(|&d| &self.dense[d as usize])
-            .filter(|e| e.id == id)
-            .map(|e| &e.record)
-            .expect("id is alive")
+    use super::*;
+
+    fn record(row: u32) -> IdRecord {
+        IdRecord {
+            archetype: ArchetypeId::from_raw(0).unwrap(),
+            row,
+        }
+    }
+
+    #[test]
+    fn ids_resolve_under_mixed_operations() {
+        let mut ids = IdAllocator::new();
+        let mut live: HashMap<Id, u32> = HashMap::new();
+        let mut dead: Vec<Id> = Vec::new();
+        let mut rng = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next_row = 0;
+
+        for _ in 0..4_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+
+            let keys: Vec<Id> = live.keys().copied().collect();
+            let pick = keys
+                .get(((rng >> 32) as usize) % keys.len().max(1))
+                .copied();
+
+            match rng % 3 {
+                0 => {
+                    next_row += 1;
+                    let id = ids.new_id(|_| record(next_row)).unwrap();
+                    assert!(!live.contains_key(&id));
+                    live.insert(id, next_row);
+                }
+                1 => {
+                    if let Some(id) = pick {
+                        assert_eq!(ids.remove_id(id).unwrap().0.row, live[&id]);
+                        assert!(ids.remove_id(id).is_err());
+                        live.remove(&id);
+                        dead.push(id);
+                    }
+                }
+                _ => {
+                    if let Some(id) = pick {
+                        next_row += 1;
+                        ids.set_location(id, record(next_row));
+                        live.insert(id, next_row);
+                    }
+                }
+            }
+
+            for (&id, &row) in &live {
+                assert_eq!(ids.row(id).unwrap().row, row);
+            }
+            for &id in &dead {
+                assert!(ids.row(id).is_err());
+                assert!(!ids.is_alive(id));
+            }
+            assert_eq!(ids.num_live() as usize, live.len());
+        }
     }
 }

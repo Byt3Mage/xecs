@@ -22,14 +22,18 @@ fn runtime_components_are_found_by_name_and_alias() {
 #[test]
 fn static_names_are_reported() {
     let ecs = Ecs::new();
-    assert_eq!(ecs.component_name(Health::KEY.id()), Some("test::runtime::Health"));
+    assert_eq!(
+        ecs.component_name(Health::KEY.id()),
+        Some("test::runtime::Health")
+    );
 }
 
 #[test]
-fn names_are_scoped_to_their_world() {
+fn names_are_scoped_to_their_ecs() {
     let mut a = Ecs::new();
     let b = Ecs::new();
-    a.new_component(ComponentDesc::new("mod::Mana", u32::SHAPE)).unwrap();
+    a.new_component(ComponentDesc::new("mod::Mana", u32::SHAPE))
+        .unwrap();
     assert_eq!(b.find_component("mod::Mana"), None);
 }
 
@@ -41,13 +45,20 @@ fn static_names_and_aliases_are_taken() {
     let err = ecs.new_component(ComponentDesc::new("test::runtime::Health", f32::SHAPE));
     assert_eq!(
         err,
-        Err(RegisterError::NameTaken { name: "test::runtime::Health".into(), by: health })
+        Err(RegisterError::NameTaken {
+            name: "test::runtime::Health".into(),
+            by: health
+        })
     );
 
-    let err = ecs.new_component(ComponentDesc::new("mod::Life", f32::SHAPE).alias("test::runtime::Hp"));
+    let err =
+        ecs.new_component(ComponentDesc::new("mod::Life", f32::SHAPE).alias("test::runtime::Hp"));
     assert_eq!(
         err,
-        Err(RegisterError::NameTaken { name: "test::runtime::Hp".into(), by: health })
+        Err(RegisterError::NameTaken {
+            name: "test::runtime::Hp".into(),
+            by: health
+        })
     );
 }
 
@@ -59,7 +70,13 @@ fn runtime_names_and_aliases_are_taken() {
         .unwrap();
 
     let err = ecs.new_component(ComponentDesc::new("mod::Mp", u32::SHAPE));
-    assert_eq!(err, Err(RegisterError::NameTaken { name: "mod::Mp".into(), by: mana }));
+    assert_eq!(
+        err,
+        Err(RegisterError::NameTaken {
+            name: "mod::Mp".into(),
+            by: mana
+        })
+    );
 }
 
 #[test]
@@ -82,7 +99,11 @@ fn invalid_names_are_rejected() {
         "mod::Ma na",
     ] {
         let err = ecs.new_component(ComponentDesc::new(name, u32::SHAPE));
-        assert_eq!(err, Err(RegisterError::InvalidName(name.into())), "{name:?}");
+        assert_eq!(
+            err,
+            Err(RegisterError::InvalidName(name.into())),
+            "{name:?}"
+        );
     }
     assert!(
         ecs.new_component(ComponentDesc::new("_mod::Mana_2", u32::SHAPE))
@@ -93,10 +114,13 @@ fn invalid_names_are_rejected() {
 #[test]
 fn failed_registration_registers_nothing() {
     let mut ecs = Ecs::new();
-    let err = ecs.new_component(ComponentDesc::new("mod::Mana", u32::SHAPE).alias("test::runtime::Hp"));
+    let err =
+        ecs.new_component(ComponentDesc::new("mod::Mana", u32::SHAPE).alias("test::runtime::Hp"));
     assert!(err.is_err());
     assert_eq!(ecs.find_component("mod::Mana"), None);
 
-    let id = ecs.new_component(ComponentDesc::new("mod::Mana", u32::SHAPE)).unwrap();
+    let id = ecs
+        .new_component(ComponentDesc::new("mod::Mana", u32::SHAPE))
+        .unwrap();
     assert_eq!(ecs.find_component("mod::Mana"), Some(id));
 }

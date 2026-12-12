@@ -8,12 +8,12 @@ use crate::{
         Id,
         allocator::{IdAllocator, IdRecord},
     },
-    table::{self, Table},
-    table_storage::{TableId, TableStorage, TableVec},
+    archetype::{self, Archetype},
+    archetypes::{ArchetypeId, Archetypes, ArchetypeVec},
     type_meta::TypeIdMap,
 };
 
-/// A set of distinct columns, named by marker types. The table graph keys
+/// A set of distinct columns, named by marker types. The archetype graph keys
 /// its transitions on the set's `TypeId`.
 ///
 /// A set whose keys repeat a column fails to compile wherever it is
@@ -188,26 +188,26 @@ impl ColumnSetInfo {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Move {
-    /// Column index on the source table.
+    /// Column index on the source archetype.
     pub(crate) src: u32,
-    /// Column index on the destination table.
+    /// Column index on the destination archetype.
     pub(crate) dst: u32,
 }
 
-/// The transition taken by inserting one component set into one table.
-/// `dst` equal to the source table means the values overwrite in place.
+/// The transition taken by inserting one component set into one archetype.
+/// `dst` equal to the source archetype means the values overwrite in place.
 pub(crate) struct InsertEdge {
-    pub(crate) dst: TableId,
+    pub(crate) dst: ArchetypeId,
     /// Destination column of each field, in field order.
     pub(crate) writes: Box<[u32]>,
     /// Source columns carried across. Empty when in place.
     pub(crate) moves: Box<[Move]>,
 }
 
-/// The transition taken by removing one component set from one table.
-/// `dst` equal to the source table means none of the set is present.
+/// The transition taken by removing one component set from one archetype.
+/// `dst` equal to the source archetype means none of the set is present.
 pub(crate) struct RemoveEdge {
-    pub(crate) dst: TableId,
+    pub(crate) dst: ArchetypeId,
     /// Source columns the destination keeps.
     pub(crate) moves: Box<[Move]>,
 }
@@ -289,39 +289,39 @@ fn plan_remove(src_cols: &[ComponentId], dst_cols: &[ComponentId]) -> Box<[Move]
         .collect()
 }
 
-/// Builds the edge taken by inserting `S` into the table `src`, creating
-/// the destination table if needed.
-fn build_insert<S: ColumnSet>(ecs: &mut Ecs, src: TableId) -> InsertEdge {
+/// Builds the edge taken by inserting `S` into the archetype `src`, creating
+/// the destination archetype if needed.
+fn build_insert<S: ColumnSet>(ecs: &mut Ecs, src: ArchetypeId) -> InsertEdge {
     let info = ecs.bundles.get_or_insert::<S>();
-    let storage = &mut ecs.storage;
+    let archetypes = &mut ecs.archetypes;
 
-    match storage.tables[src].sig.try_union(&info.sig) {
+    match archetypes.list[src].sig.try_union(&info.sig) {
         None => InsertEdge {
             dst: src,
-            writes: plan_in_place(&storage.tables[src].cols, &info.fields),
+            writes: plan_in_place(&archetypes.list[src].cols, &info.fields),
             moves: Box::new([]),
         },
         Some(sig) => {
-            let dst = storage.get_or_create(&mut ecs.components, sig);
-            let (src_table, dst_table) = storage.tables.get_2(src, dst);
-            let (writes, moves) = plan_moved(&src_table.cols, &dst_table.cols, &info.fields);
+            let dst = archetypes.get_or_create(&mut ecs.components, sig);
+            let (src_arch, dst_arch) = archetypes.list.get_2(src, dst);
+            let (writes, moves) = plan_moved(&src_arch.cols, &dst_arch.cols, &info.fields);
             InsertEdge { dst, writes, moves }
         }
     }
 }
 
-/// Builds the edge taken by removing `S` from the table `src`, creating the
-/// destination table if needed.
-fn build_remove<S: ColumnSet>(ecs: &mut Ecs, src: TableId) -> RemoveEdge {
+/// Builds the edge taken by removing `S` from the archetype `src`, creating the
+/// destination archetype if needed.
+fn build_remove<S: ColumnSet>(ecs: &mut Ecs, src: ArchetypeId) -> RemoveEdge {
     let info = ecs.bundles.get_or_insert::<S>();
-    let storage = &mut ecs.storage;
+    let archetypes = &mut ecs.archetypes;
 
-    match storage.tables[src].sig.try_difference(&info.sig) {
+    match archetypes.list[src].sig.try_difference(&info.sig) {
         None => RemoveEdge { dst: src, moves: Box::new([]) },
         Some(sig) => {
-            let dst = storage.get_or_create(&mut ecs.components, sig);
-            let (src_table, dst_table) = storage.tables.get_2(src, dst);
-            let moves = plan_remove(&src_table.cols, &dst_table.cols);
+            let dst = archetypes.get_or_create(&mut ecs.components, sig);
+            let (src_arch, dst_arch) = archetypes.list.get_2(src, dst);
+            let moves = plan_remove(&src_arch.cols, &dst_arch.cols);
             RemoveEdge { dst, moves }
         }
     }
@@ -332,19 +332,19 @@ fn build_remove<S: ColumnSet>(ecs: &mut Ecs, src: TableId) -> RemoveEdge {
 pub(crate) fn insert<B: Bundle>(ecs: &mut Ecs, r: IdRecord, bundle: B) {
     const { assert_unique::<B::Set>() };
 
-    let TableStorage { inserts, tables, .. } = &mut ecs.storage;
+    let Archetypes { inserts, list: archetypes, .. } = &mut ecs.archetypes;
 
     #[cold]
     #[inline(never)]
     fn insert_slow<B: Bundle>(ecs: &mut Ecs, r: IdRecord, bundle: B) {
-        let edge = build_insert::<B::Set>(ecs, r.table);
-        let edge = ecs.storage.inserts[r.table].entry::<B::Set>().or_insert(edge);
-        unsafe { table::insert(&mut ecs.storage.tables, &mut ecs.ids, r, edge, bundle) };
+        let edge = build_insert::<B::Set>(ecs, r.archetype);
+        let edge = ecs.archetypes.inserts[r.archetype].entry::<B::Set>().or_insert(edge);
+        unsafe { archetype::insert(&mut ecs.archetypes.list, &mut ecs.ids, r, edge, bundle) };
     }
 
-    // SAFETY: `r` is live, and the edge was built for `r.table` and `B::Set`.
-    match inserts[r.table].get::<B::Set>() {
-        Some(edge) => unsafe { table::insert(tables, &mut ecs.ids, r, edge, bundle) },
+    // SAFETY: `r` is live, and the edge was built for `r.archetype` and `B::Set`.
+    match inserts[r.archetype].get::<B::Set>() {
+        Some(edge) => unsafe { archetype::insert(archetypes, &mut ecs.ids, r, edge, bundle) },
         None => insert_slow(ecs, r, bundle),
     }
 }
@@ -353,61 +353,61 @@ pub(crate) fn insert<B: Bundle>(ecs: &mut Ecs, r: IdRecord, bundle: B) {
 pub(crate) fn remove<S: ColumnSet>(ecs: &mut Ecs, r: IdRecord) {
     assert_unique::<S>();
 
-    let TableStorage { removes, tables, .. } = &mut ecs.storage;
+    let Archetypes { removes, list: archetypes, .. } = &mut ecs.archetypes;
 
     #[cold]
     #[inline(never)]
     fn remove_slow<S: ColumnSet>(ecs: &mut Ecs, r: IdRecord) {
-        let edge = build_remove::<S>(ecs, r.table);
-        let edge = ecs.storage.removes[r.table].entry::<S>().or_insert(edge);
-        unsafe { table::remove(&mut ecs.storage.tables, &mut ecs.ids, r, edge) };
+        let edge = build_remove::<S>(ecs, r.archetype);
+        let edge = ecs.archetypes.removes[r.archetype].entry::<S>().or_insert(edge);
+        unsafe { archetype::remove(&mut ecs.archetypes.list, &mut ecs.ids, r, edge) };
     }
 
-    // SAFETY: `r` is live, and the edge was built for `r.table`.
-    match removes[r.table].get::<S>() {
-        Some(edge) => unsafe { table::remove(tables, &mut ecs.ids, r, edge) },
+    // SAFETY: `r` is live, and the edge was built for `r.archetype`.
+    match removes[r.archetype].get::<S>() {
+        Some(edge) => unsafe { archetype::remove(archetypes, &mut ecs.ids, r, edge) },
         None => remove_slow::<S>(ecs, r),
     }
 }
 
 #[inline]
-fn get_insert_edge<S, F, R>(ecs: &mut Ecs, table: TableId, f: F) -> R
+fn get_insert_edge<S, F, R>(ecs: &mut Ecs, archetype: ArchetypeId, f: F) -> R
 where
     S: ColumnSet,
-    F: FnOnce(&mut TableVec<Table>, &mut IdAllocator, &InsertEdge) -> R,
+    F: FnOnce(&mut ArchetypeVec<Archetype>, &mut IdAllocator, &InsertEdge) -> R,
 {
     #[cold]
     #[inline(never)]
-    fn slow<S, F, R>(ecs: &mut Ecs, table: TableId, f: F) -> R
+    fn slow<S, F, R>(ecs: &mut Ecs, archetype: ArchetypeId, f: F) -> R
     where
         S: ColumnSet,
-        F: FnOnce(&mut TableVec<Table>, &mut IdAllocator, &InsertEdge) -> R,
+        F: FnOnce(&mut ArchetypeVec<Archetype>, &mut IdAllocator, &InsertEdge) -> R,
     {
-        let edge = build_insert::<S>(ecs, table);
-        let edge = ecs.storage.inserts[table].entry::<S>().or_insert(edge);
-        f(&mut ecs.storage.tables, &mut ecs.ids, edge)
+        let edge = build_insert::<S>(ecs, archetype);
+        let edge = ecs.archetypes.inserts[archetype].entry::<S>().or_insert(edge);
+        f(&mut ecs.archetypes.list, &mut ecs.ids, edge)
     }
 
-    let TableStorage { tables, inserts, .. } = &mut ecs.storage;
+    let Archetypes { list: archetypes, inserts, .. } = &mut ecs.archetypes;
 
-    match inserts[table].get::<S>() {
-        Some(edge) => f(tables, &mut ecs.ids, edge),
-        None => slow::<S, F, R>(ecs, table, f),
+    match inserts[archetype].get::<S>() {
+        Some(edge) => f(archetypes, &mut ecs.ids, edge),
+        None => slow::<S, F, R>(ecs, archetype, f),
     }
 }
 
 /// Creates one id holding `bundle`.
 pub(crate) fn create<B: Bundle>(ecs: &mut Ecs, f: impl FnOnce(Id) -> B) -> Result<Id, IdsExhausted> {
-    get_insert_edge::<B::Set, _, _>(ecs, TableStorage::ROOT, |tables, ids, edge| {
+    get_insert_edge::<B::Set, _, _>(ecs, Archetypes::ROOT, |archetypes, ids, edge| {
         ids.new_id(|id| {
-            let table = &mut tables[edge.dst];
-            table.data.reserve(1);
+            let archetype = &mut archetypes[edge.dst];
+            archetype.data.reserve(1);
             // SAFETY:
             // - capacity for the row is reserved above.
-            // - the root table has no columns, so an edge out of it writes every
+            // - the root archetype has no columns, so an edge out of it writes every
             //   column of its destination, one per sized field of `B::Set`.
-            let row = unsafe { table::create_row(table, id, &edge.writes, f(id)) };
-            IdRecord { table: edge.dst, row }
+            let row = unsafe { archetype::create_row(archetype, id, &edge.writes, f(id)) };
+            IdRecord { archetype: edge.dst, row }
         })
     })
 }
@@ -421,17 +421,17 @@ pub(crate) fn batch_create<B: Bundle>(
 ) -> Result<(), IdsExhausted> {
     ecs.ids.ensure_available(n)?;
 
-    get_insert_edge::<B::Set, _, _>(ecs, TableStorage::ROOT, |tables, ids, edge| {
-        let table = &mut tables[edge.dst];
-        table.data.reserve(n as usize);
+    get_insert_edge::<B::Set, _, _>(ecs, Archetypes::ROOT, |archetypes, ids, edge| {
+        let archetype = &mut archetypes[edge.dst];
+        archetype.data.reserve(n as usize);
         for i in 0..n {
             ids.new_id(|id| {
                 // SAFETY:
                 // - capacity for the row is reserved above.
-                // - the root table has no columns, so an edge out of it writes every
+                // - the root archetype has no columns, so an edge out of it writes every
                 //   column of its destination, one per sized field of `B::Set`.
-                let row = unsafe { table::create_row(table, id, &edge.writes, f(i, id)) };
-                IdRecord { table: edge.dst, row }
+                let row = unsafe { archetype::create_row(archetype, id, &edge.writes, f(i, id)) };
+                IdRecord { archetype: edge.dst, row }
             })?;
         }
         Ok(())
