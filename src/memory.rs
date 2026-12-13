@@ -88,7 +88,9 @@ impl RowLayout {
 
     #[inline(always)]
     pub(crate) fn new_block(&self) -> RawBlock {
-        RawBlock { ptr: self.0.dangling_ptr() }
+        RawBlock {
+            ptr: self.0.dangling_ptr(),
+        }
     }
 }
 
@@ -179,7 +181,14 @@ impl RawBlock {
     /// Both blocks have row size `stride`; both ranges are within their
     /// capacities; the blocks are distinct allocations.
     #[inline]
-    pub(crate) unsafe fn copy_rows(&self, stride: usize, src: u32, dest: &RawBlock, dst: u32, count: u32) {
+    pub(crate) unsafe fn copy_rows(
+        &self,
+        stride: usize,
+        src: u32,
+        dest: &RawBlock,
+        dst: u32,
+        count: u32,
+    ) {
         unsafe {
             let src = self.row(stride, src);
             let dst = dest.row(stride, dst);

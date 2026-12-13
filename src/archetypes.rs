@@ -424,6 +424,7 @@ pub(crate) unsafe fn create(
     set: SetId,
     values: impl RowSource,
 ) -> Result<Id, IdsExhausted> {
+    ecs.settle();
     with_root_edge(ecs, set, |list, ids, edge| {
         let archetype = &mut list[edge.dst];
         archetype.data.reserve(1);
@@ -454,6 +455,7 @@ pub(crate) unsafe fn create_many<V: RowSource>(
     out: &mut [Id],
     mut f: impl FnMut(usize, Id) -> V,
 ) -> Result<(), IdsExhausted> {
+    ecs.settle();
     let n = u32::try_from(out.len()).map_err(|_| IdsExhausted)?;
     ecs.ids.ensure_available(n)?;
 

@@ -98,9 +98,8 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
-    /// Checks each repr of `row` against its component's shape, converts it
-    /// to the column value, and interns the row's set. On error, nothing is
-    /// interned.
+    /// Checks each repr of `row` against its component's shape and converts it
+    /// to the column value.
     pub(crate) fn stage(&mut self, row: &RowBuf, components: &Components) -> Result<(), RowError> {
         self.bytes.clear();
         self.lens.clear();

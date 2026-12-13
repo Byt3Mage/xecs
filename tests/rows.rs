@@ -48,15 +48,15 @@ fn rows_write_static_components() -> Result<(), Box<dyn Error>> {
         .put(Player::KEY.id(), &[])?;
     let a = ecs.insert_row(&row)?;
 
-    assert_eq!(*ecs.get::<Hp>(a)?, 3.5);
-    assert!(*ecs.get::<Alive>(a)?);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 3.5);
+    assert!(*ecs.get::<&Alive>(a)?);
     assert!(ecs.has::<Player>(a)?);
 
     row.clear();
     row.put(Hp::KEY.id(), &f32s(&[7.0]))?;
     ecs.write_row(a, &row)?;
-    assert_eq!(*ecs.get::<Hp>(a)?, 7.0);
-    assert!(*ecs.get::<Alive>(a)?);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 7.0);
+    assert!(*ecs.get::<&Alive>(a)?);
 
     Ok(())
 }
@@ -72,10 +72,10 @@ fn rows_and_typed_writes_share_archetypes() -> Result<(), Box<dyn Error>> {
     let b = ecs.insert_row(&row)?;
 
     let mut n = 0;
-    ecs.query::<&Hp>()?.each_archetype(&mut ecs, |_| n += 1)?;
+    ecs.query::<&Hp>().each_archetype(&mut ecs, |_| n += 1)?;
     assert_eq!(n, 1);
-    assert_eq!(*ecs.get::<Hp>(a)?, 1.0);
-    assert!(!*ecs.get::<Alive>(b)?);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 1.0);
+    assert!(!*ecs.get::<&Alive>(b)?);
 
     Ok(())
 }
@@ -89,8 +89,8 @@ fn converted_components_take_their_repr() -> Result<(), Box<dyn Error>> {
         .put(Target::KEY.id(), &some_target(9, 1).0)?;
     let a = ecs.insert_row(&row)?;
 
-    assert_eq!(*ecs.get::<Facing>(a)?, glam::Vec3A::new(1.0, 2.0, 3.0));
-    assert_eq!(*ecs.get::<Target>(a)?, Some(Id::new(9, NonZeroU32::MIN)));
+    assert_eq!(*ecs.get::<&Facing>(a)?, glam::Vec3A::new(1.0, 2.0, 3.0));
+    assert_eq!(*ecs.get::<&Target>(a)?, Some(Id::new(9, NonZeroU32::MIN)));
 
     Ok(())
 }
@@ -142,7 +142,7 @@ fn invalid_reprs_are_rejected_and_nothing_is_written() -> Result<(), Box<dyn Err
         })
     ));
 
-    assert_eq!(*ecs.get::<Hp>(a)?, 1.0);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 1.0);
     assert!(!ecs.has::<Alive>(a)?);
     assert!(!ecs.has::<Target>(a)?);
 
@@ -181,19 +181,19 @@ fn runtime_components_are_writable_and_removable() -> Result<(), Box<dyn Error>>
     let a = ecs.insert_row(&row)?;
     let b = ecs.insert_row(&row)?;
 
-    assert_eq!(*ecs.get::<Hp>(a)?, 2.0);
-    assert_eq!(*ecs.get::<Hp>(b)?, 2.0);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 2.0);
+    assert_eq!(*ecs.get::<&Hp>(b)?, 2.0);
 
     ecs.remove_ids(a, &[mana, Player::KEY.id()])?;
-    assert_eq!(*ecs.get::<Hp>(a)?, 2.0);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 2.0);
 
     let mut n = 0;
-    ecs.query::<&Hp>()?.each_archetype(&mut ecs, |_| n += 1)?;
+    ecs.query::<&Hp>().each_archetype(&mut ecs, |_| n += 1)?;
     assert_eq!(n, 2);
 
     ecs.remove_ids(b, &[mana])?;
     let mut counts = Vec::new();
-    ecs.query::<&Hp>()?
+    ecs.query::<&Hp>()
         .each_archetype(&mut ecs, |hp| counts.push(hp.len()))?;
     assert_eq!(counts, [2]);
 
@@ -208,7 +208,7 @@ fn empty_rows_create_empty_ids() -> Result<(), Box<dyn Error>> {
     assert!(ecs.is_alive(a));
 
     let mut ids = Vec::new();
-    ecs.query::<Id>()?.each(&mut ecs, |id| ids.push(id))?;
+    ecs.query::<Id>().each(&mut ecs, |id| ids.push(id))?;
     assert_eq!(ids, [a]);
 
     Ok(())

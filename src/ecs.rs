@@ -1,7 +1,8 @@
 use std::{mem, num::NonZeroU32, sync::atomic::AtomicU32};
 
 use crate::{
-    AccessError, IdsExhausted, Query, QueryData, QueryFilter, Shape, archetype,
+    GetError, IdsExhausted, Query, QueryData, QueryFilter, ReadOnlyData, Shape,
+    archetype::{self, Archetype},
     archetypes::{self, Archetypes},
     component::{
         self, Component, ComponentDesc, ComponentId,
@@ -12,6 +13,7 @@ use crate::{
         Id,
         allocator::{EntryFlags, IdAllocator, IdRecord, NotAlive},
     },
+    query::{self, access},
     row::{RowBuf, RowError, Staged},
     set::{SetDef, Sets, Typed, ValuesOf, assert_distinct},
     table::{NewTableError, Rows, RowsMut, TableDef, TableError, TableId, Tables},
@@ -78,16 +80,24 @@ impl Ecs {
     /// Creates an [Id] with no components, as a row of the root archetype.
     #[inline]
     pub fn insert_empty(&mut self) -> Result<Id, IdsExhausted> {
-        self.ids.new_id(|id| {
-            let archetype = Archetypes::ROOT;
-            let root = &mut self.archetypes.list[archetype];
-            root.data.reserve(1);
-            // SAFETY: one row is reserved, and the root archetype has no columns.
-            IdRecord {
-                archetype,
-                row: unsafe { root.data.push_row(id) },
-            }
-        })
+        self.settle();
+        let root = &mut self.archetypes.list[Archetypes::ROOT];
+        self.ids.new_id(|id| push_root_row(root, id))
+    }
+
+    /// Makes every id reserved by a command buffer live, with no components.
+    #[inline(always)]
+    pub(crate) fn settle(&mut self) {
+        #[cold]
+        #[inline(never)]
+        fn settle_reserved(ecs: &mut Ecs) {
+            let root = &mut ecs.archetypes.list[Archetypes::ROOT];
+            ecs.ids.settle(|id| push_root_row(root, id));
+        }
+
+        if self.ids.has_reserved() {
+            settle_reserved(self);
+        }
     }
 
     /// Creates an [Id] holding `values`, one per component of `S`.
@@ -272,6 +282,8 @@ impl Ecs {
 
     /// Destroys `id`, its row, and its row in every table.
     pub fn delete(&mut self, id: Id) -> Result<(), NotAlive> {
+        self.settle();
+
         let (r, flags) = self.ids.remove_id(id)?;
         archetype::remove_id(self, r);
 
@@ -289,32 +301,32 @@ impl Ecs {
         let c = component::id::<C>();
         Ok(self.archetypes.list[r.archetype].has_component(c))
     }
-
-    #[inline(always)]
-    pub fn get<C: Component>(&self, id: Id) -> Result<&C::Data, EcsGetError> {
-        let r = self.ids.row(id)?;
-        let comp = component::id::<C>();
-        unsafe { component::get(&self.archetypes.list, r, comp) }
-            .ok_or(EcsGetError::NoComponent { id, comp })
+    /// What `D` fetches from `id`, through a shared borrow.
+    #[inline]
+    pub fn get<D: ReadOnlyData>(&self, id: Id) -> Result<D::Value<'_>, GetError> {
+        const { access::check(&D::ACCESS) };
+        // SAFETY: `D` only reads.
+        unsafe { query::fetch_one::<D>(self, id) }
     }
 
-    #[inline(always)]
-    pub fn get_mut<C: Component>(&mut self, id: Id) -> Result<&mut C::Data, EcsGetError> {
-        let r = self.ids.row(id)?;
-        let comp = component::id::<C>();
-        unsafe { component::get_mut(&mut self.archetypes.list, r, comp) }
-            .ok_or(EcsGetError::NoComponent { id, comp })
+    /// What `D` fetches from `id`.
+    #[inline]
+    pub fn get_mut<D: QueryData>(&mut self, id: Id) -> Result<D::Value<'_>, GetError> {
+        const { access::check(&D::ACCESS) };
+        // SAFETY: `self` is borrowed uniquely for the value's lifetime, and
+        // `D`'s access is checked above.
+        unsafe { query::fetch_one::<D>(self, id) }
     }
 
     /// Creates a query fetching `D` from every matching id.
     #[inline]
-    pub fn query<D: QueryData>(&self) -> Result<Query<D>, AccessError> {
+    pub fn query<D: QueryData>(&self) -> Query<D> {
         Query::new(self)
     }
 
     /// Creates a query fetching `D` from every id matching `D` and `F`.
     #[inline]
-    pub fn query_filtered<D: QueryData, F: QueryFilter>(&self) -> Result<Query<D, F>, AccessError> {
+    pub fn query_filtered<D: QueryData, F: QueryFilter>(&self) -> Query<D, F> {
         Query::new(self)
     }
 
@@ -334,12 +346,16 @@ impl Ecs {
     }
 }
 
-#[derive(Debug, thiserror::Error, Clone, Copy)]
-pub enum EcsGetError {
-    #[error(transparent)]
-    NotAlive(#[from] NotAlive),
-    #[error("{id} does not have component {comp}")]
-    NoComponent { id: Id, comp: ComponentId },
+/// Appends a row for `id` to the root archetype.
+#[inline]
+fn push_root_row(root: &mut Archetype, id: Id) -> IdRecord {
+    root.data.reserve(1);
+    // SAFETY: one row is reserved, and the root archetype has no columns.
+    let row = unsafe { root.data.push_row(id) };
+    IdRecord {
+        archetype: Archetypes::ROOT,
+        row,
+    }
 }
 
 // Ensures Ecs can be shared and moved across threads.

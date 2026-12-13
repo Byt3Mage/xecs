@@ -123,6 +123,17 @@ impl TableData {
         }
     }
 
+    /// The value of column `col` at `row`.
+    ///
+    /// # Safety
+    /// Column `col` stores `T`, and `row` is within capacity.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn cell<T>(&self, col: usize, row: u32) -> NonNull<T> {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.columns[col].row(row).cast() }
+    }
+
     /// Ensure all columns have capacity for at least `additional` more rows.
     /// Column capacity always equals `ids.capacity()`.
     #[inline(always)]
@@ -249,12 +260,6 @@ impl Archetype {
     #[inline]
     pub(crate) fn column_index(&self, id: ComponentId) -> Option<u32> {
         self.cols.binary_search(&id).ok().map(|i| i as u32)
-    }
-
-    /// The column storing `id`, if this archetype has it.
-    #[inline]
-    pub(crate) fn column_of(&self, id: ComponentId) -> Option<&Column> {
-        self.column_index(id).map(|i| self.column(i))
     }
 
     /// Borrow a column by index.

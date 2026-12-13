@@ -58,10 +58,10 @@ fn option_components_store_options() -> Result<(), Box<dyn Error>> {
     let a = insert!(ecs, {Target: Some(id(4)), Charge: Opt::Some(0.5)})?;
     let b = insert!(ecs, {Target: None, Charge: Opt::None})?;
 
-    assert_eq!(*ecs.get::<Target>(a)?, Some(id(4)));
-    assert_eq!(*ecs.get::<Charge>(a)?, Opt::Some(0.5));
-    assert_eq!(*ecs.get::<Target>(b)?, None);
-    assert_eq!(*ecs.get::<Charge>(b)?, Opt::None);
+    assert_eq!(*ecs.get::<&Target>(a)?, Some(id(4)));
+    assert_eq!(*ecs.get::<&Charge>(a)?, Opt::Some(0.5));
+    assert_eq!(*ecs.get::<&Target>(b)?, None);
+    assert_eq!(*ecs.get::<&Charge>(b)?, Opt::None);
 
     Ok(())
 }

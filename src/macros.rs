@@ -166,16 +166,33 @@ macro_rules! schema {
                 _rows: ::core::marker::PhantomData<&'a ()>,
             }
 
+            /// A shared reference to each field of one row.
+            pub struct Ref<'a> {
+                $(pub $field: &'a $ty,)*
+                _rows: ::core::marker::PhantomData<&'a ()>,
+            }
+
+            /// A unique reference to each field of one row.
+            pub struct Mut<'a> {
+                $(pub $field: &'a mut $ty,)*
+                _rows: ::core::marker::PhantomData<&'a ()>,
+            }
+
             // SAFETY: the derived shape lists every field in declaration
             // order, `assert_columns` checks that none is zero-sized, `KEY`
-            // carries that shape, and column `i` is viewed as field `i`.
+            // carries that shape, and every view takes column `i` as field
+            // `i`.
             unsafe impl $crate::TableDef for $name {
                 type Cols<'a> = Cols<'a>;
                 type ColsMut<'a> = ColsMut<'a>;
+                type Ref<'a> = Ref<'a>;
+                type Mut<'a> = Mut<'a>;
 
                 #[doc(hidden)]
                 const KEY: &'static $crate::TableKey = {
+                    static SLOT: $crate::KeySlot = $crate::KeySlot::new();
                     static KEY: $crate::TableKey = $crate::TableKey::new(
+                        &SLOT,
                         ::core::concat!($(::core::stringify!($ns), "::",)+ ::core::stringify!($name)),
                         &[$(::core::concat!(::core::stringify!($af) $(, "::", ::core::stringify!($am))*)),*],
                         <$name as $crate::Native>::SHAPE,
@@ -207,6 +224,33 @@ macro_rules! schema {
                     unsafe {
                         ColsMut {
                             $($field: { col += 1; $crate::ColMut(data.slice_mut(col - 1)) },)*
+                            _rows: ::core::marker::PhantomData,
+                        }
+                    }
+                }
+
+                #[allow(unused_mut, unused_variables, unused_assignments)]
+                unsafe fn row_ref(data: &$crate::TableData, row: u32) -> Ref<'_> {
+                    let mut col = 0;
+                    // SAFETY: column `i` stores field `i`, and `row` is a row
+                    // of the table.
+                    unsafe {
+                        Ref {
+                            $($field: { col += 1; data.cell(col - 1, row).as_ref() },)*
+                            _rows: ::core::marker::PhantomData,
+                        }
+                    }
+                }
+
+                #[allow(unused_mut, unused_variables, unused_assignments)]
+                unsafe fn row_mut(data: &$crate::TableData, row: u32) -> Mut<'_> {
+                    let mut col = 0;
+                    // SAFETY: column `i` stores field `i`, `row` is a row of
+                    // the table, each field is referenced once, and the
+                    // caller guarantees nothing else accesses the row.
+                    unsafe {
+                        Mut {
+                            $($field: { col += 1; data.cell(col - 1, row).as_mut() },)*
                             _rows: ::core::marker::PhantomData,
                         }
                     }

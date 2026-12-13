@@ -60,11 +60,11 @@ fn foreign_data_is_stored_directly() -> Result<(), Box<dyn Error>> {
         Player,
     })?;
 
-    assert_eq!(*ecs.get::<Velocity>(a)?, glam::Vec3::new(1.0, 2.0, 3.0));
-    assert_eq!(*ecs.get::<Facing>(a)?, glam::Vec3A::X);
+    assert_eq!(*ecs.get::<&Velocity>(a)?, glam::Vec3::new(1.0, 2.0, 3.0));
+    assert_eq!(*ecs.get::<&Facing>(a)?, glam::Vec3A::X);
 
-    ecs.get_mut::<Velocity>(a)?.y += 1.0;
-    assert_eq!(ecs.get::<Velocity>(a)?.y, 3.0);
+    ecs.get_mut::<&mut Velocity>(a)?.y += 1.0;
+    assert_eq!(ecs.get::<&Velocity>(a)?.y, 3.0);
 
     Ok(())
 }

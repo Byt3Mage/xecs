@@ -1,6 +1,6 @@
 use std::{alloc::Layout, mem::offset_of};
 
-use crate::{HasMeta, Id};
+use crate::{HasMeta, Id, utils::str_eq};
 
 /// The layout of a value: its size, alignment and structure.
 ///
@@ -602,21 +602,6 @@ const fn check_fields(size: usize, align: usize, start: usize, fields: &'static 
         }
         i += 1;
     }
-}
-
-const fn str_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

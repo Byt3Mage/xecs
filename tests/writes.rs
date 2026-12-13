@@ -15,7 +15,7 @@ set!(pub Stats = (Hp, Mana, Level));
 
 fn archetypes_with<D: SliceData>(ecs: &mut Ecs) -> Result<usize, Box<dyn Error>> {
     let mut n = 0;
-    ecs.query::<D>()?.each_archetype(ecs, |_| n += 1)?;
+    ecs.query::<D>().each_archetype(ecs, |_| n += 1)?;
     Ok(n)
 }
 
@@ -27,9 +27,9 @@ fn single_component_with_value() -> Result<(), Box<dyn Error>> {
     let b = insert!(ecs, { Mana: 9, })?;
     let c = ecs.insert::<Mana>(11)?;
 
-    assert_eq!(*ecs.get::<Mana>(a)?, 5);
-    assert_eq!(*ecs.get::<Mana>(b)?, 9);
-    assert_eq!(*ecs.get::<Mana>(c)?, 11);
+    assert_eq!(*ecs.get::<&Mana>(a)?, 5);
+    assert_eq!(*ecs.get::<&Mana>(b)?, 9);
+    assert_eq!(*ecs.get::<&Mana>(c)?, 11);
     assert_eq!(archetypes_with::<&Mana>(&mut ecs)?, 1);
 
     Ok(())
@@ -54,9 +54,9 @@ fn values_and_tags_mix() -> Result<(), Box<dyn Error>> {
     let a = insert!(ecs, { Player, Mana: 2, Hp: 3.0, Level: 4 })?;
 
     assert!(ecs.has::<Player>(a)?);
-    assert_eq!(*ecs.get::<Mana>(a)?, 2);
-    assert_eq!(*ecs.get::<Hp>(a)?, 3.0);
-    assert_eq!(*ecs.get::<Level>(a)?, 4);
+    assert_eq!(*ecs.get::<&Mana>(a)?, 2);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 3.0);
+    assert_eq!(*ecs.get::<&Level>(a)?, 4);
 
     Ok(())
 }
@@ -68,10 +68,10 @@ fn field_order_does_not_matter() -> Result<(), Box<dyn Error>> {
     let a = insert!(ecs, { Hp: 1.5, Mana: 2 })?;
     let b = insert!(ecs, { Mana: 3, Hp: 4.5 })?;
 
-    assert_eq!(*ecs.get::<Hp>(a)?, 1.5);
-    assert_eq!(*ecs.get::<Mana>(a)?, 2);
-    assert_eq!(*ecs.get::<Hp>(b)?, 4.5);
-    assert_eq!(*ecs.get::<Mana>(b)?, 3);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 1.5);
+    assert_eq!(*ecs.get::<&Mana>(a)?, 2);
+    assert_eq!(*ecs.get::<&Hp>(b)?, 4.5);
+    assert_eq!(*ecs.get::<&Mana>(b)?, 3);
     assert_eq!(archetypes_with::<&Hp>(&mut ecs)?, 1);
 
     Ok(())
@@ -84,13 +84,13 @@ fn writes_overwrite_and_add() -> Result<(), Box<dyn Error>> {
     let a = insert!(ecs, { Mana: 7, Hp: 2.0 })?;
     insert!(ecs, a, { Mana: 1, Player })?;
 
-    assert_eq!(*ecs.get::<Mana>(a)?, 1);
-    assert_eq!(*ecs.get::<Hp>(a)?, 2.0);
+    assert_eq!(*ecs.get::<&Mana>(a)?, 1);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 2.0);
     assert!(ecs.has::<Player>(a)?);
 
     insert!(ecs, a, { Hp: 6.0 })?;
-    assert_eq!(*ecs.get::<Hp>(a)?, 6.0);
-    assert_eq!(*ecs.get::<Mana>(a)?, 1);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 6.0);
+    assert_eq!(*ecs.get::<&Mana>(a)?, 1);
 
     Ok(())
 }
@@ -109,8 +109,8 @@ fn values_from_locals_and_blocks() -> Result<(), Box<dyn Error>> {
         Player,
     })?;
 
-    assert_eq!(*ecs.get::<Mana>(a)?, 20);
-    assert_eq!(*ecs.get::<Hp>(a)?, 1.5);
+    assert_eq!(*ecs.get::<&Mana>(a)?, 20);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 1.5);
     assert!(ecs.has::<Player>(a)?);
 
     Ok(())
@@ -126,17 +126,17 @@ fn named_sets_insert_write_and_remove() -> Result<(), Box<dyn Error>> {
 
     assert_eq!(
         (
-            *ecs.get::<Hp>(a)?,
-            *ecs.get::<Mana>(a)?,
-            *ecs.get::<Level>(a)?
+            *ecs.get::<&Hp>(a)?,
+            *ecs.get::<&Mana>(a)?,
+            *ecs.get::<&Level>(a)?
         ),
         (1.0, 2, 3)
     );
     assert_eq!(
         (
-            *ecs.get::<Hp>(b)?,
-            *ecs.get::<Mana>(b)?,
-            *ecs.get::<Level>(b)?
+            *ecs.get::<&Hp>(b)?,
+            *ecs.get::<&Mana>(b)?,
+            *ecs.get::<&Level>(b)?
         ),
         (4.0, 5, 6)
     );
@@ -157,7 +157,7 @@ fn removing_absent_components_does_nothing() -> Result<(), Box<dyn Error>> {
     remove!(ecs, a, { Hp })?;
     remove!(ecs, a, { Hp, Player })?;
 
-    assert_eq!(*ecs.get::<Mana>(a)?, 3);
+    assert_eq!(*ecs.get::<&Mana>(a)?, 3);
     assert!(!ecs.has::<Hp>(a)?);
 
     Ok(())
@@ -171,11 +171,11 @@ fn removing_everything_keeps_the_row() -> Result<(), Box<dyn Error>> {
     remove!(ecs, a, { Mana, Player })?;
 
     let mut ids = Vec::new();
-    ecs.query::<Id>()?.each(&mut ecs, |id| ids.push(id))?;
+    ecs.query::<Id>().each(&mut ecs, |id| ids.push(id))?;
     assert_eq!(ids, [a]);
 
     insert!(ecs, a, { Hp: 1.0 })?;
-    assert_eq!(*ecs.get::<Hp>(a)?, 1.0);
+    assert_eq!(*ecs.get::<&Hp>(a)?, 1.0);
 
     Ok(())
 }
@@ -189,8 +189,8 @@ fn empty_ids_take_writes() -> Result<(), Box<dyn Error>> {
     ecs.write::<Stats>(a, (1.0, 2, 3))?;
     ecs.write::<Stats>(b, (4.0, 5, 6))?;
 
-    assert_eq!(*ecs.get::<Mana>(a)?, 2);
-    assert_eq!(*ecs.get::<Mana>(b)?, 5);
+    assert_eq!(*ecs.get::<&Mana>(a)?, 2);
+    assert_eq!(*ecs.get::<&Mana>(b)?, 5);
     assert_eq!(archetypes_with::<&Mana>(&mut ecs)?, 1);
 
     Ok(())
@@ -204,8 +204,8 @@ fn insert_many_fills_every_slot() -> Result<(), Box<dyn Error>> {
     ecs.insert_many::<Stats>(&mut ids, |i, _| (i as f32, i as u32, 0))?;
 
     for (i, &id) in ids.iter().enumerate() {
-        assert_eq!(*ecs.get::<Mana>(id)?, i as u32);
-        assert_eq!(*ecs.get::<Hp>(id)?, i as f32);
+        assert_eq!(*ecs.get::<&Mana>(id)?, i as u32);
+        assert_eq!(*ecs.get::<&Hp>(id)?, i as f32);
     }
     assert_eq!(ecs.live_count(), 5);
 
@@ -241,13 +241,13 @@ fn deleting_keeps_other_rows_intact() -> Result<(), Box<dyn Error>> {
     ecs.delete(a)?;
 
     assert!(!ecs.is_alive(a));
-    assert_eq!(*ecs.get::<Mana>(b)?, 2);
-    assert_eq!(*ecs.get::<Mana>(c)?, 3);
-    assert_eq!(*ecs.get::<Hp>(c)?, 3.0);
+    assert_eq!(*ecs.get::<&Mana>(b)?, 2);
+    assert_eq!(*ecs.get::<&Mana>(c)?, 3);
+    assert_eq!(*ecs.get::<&Hp>(c)?, 3.0);
 
     let d = insert!(ecs, { Mana: 4, Hp: 4.0 })?;
     assert_ne!(d, a);
-    assert_eq!(*ecs.get::<Mana>(d)?, 4);
+    assert_eq!(*ecs.get::<&Mana>(d)?, 4);
 
     Ok(())
 }

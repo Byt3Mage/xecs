@@ -28,7 +28,10 @@ impl Components {
     pub fn new() -> Self {
         let keys = static_components();
         let infos = keys.iter().map(|k| ComponentInfo::from_key(k)).collect();
-        Self { infos, names: AHashMap::new() }
+        Self {
+            infos,
+            names: AHashMap::new(),
+        }
     }
 
     /// The component named or aliased `name`.
@@ -47,7 +50,8 @@ impl Components {
     /// names, distinct from each other and from every registered name and
     /// alias.
     pub fn new_component(&mut self, desc: ComponentDesc) -> Result<ComponentId, RegisterError> {
-        let id = ComponentId::from_raw(self.infos.len() as u32).ok_or(RegisterError::TooManyComponents)?;
+        let id = ComponentId::from_raw(self.infos.len() as u32)
+            .ok_or(RegisterError::TooManyComponents)?;
         let claims = || std::iter::once(&desc.name).chain(desc.aliases.iter());
 
         for (i, name) in claims().enumerate() {
@@ -55,7 +59,10 @@ impl Components {
                 return Err(RegisterError::InvalidName(name.clone()));
             }
             if let Some(by) = self.find(name) {
-                return Err(RegisterError::NameTaken { name: name.clone(), by });
+                return Err(RegisterError::NameTaken {
+                    name: name.clone(),
+                    by,
+                });
             }
             if claims().take(i).any(|earlier| earlier == name) {
                 return Err(RegisterError::RepeatedName(name.clone()));
@@ -66,7 +73,8 @@ impl Components {
             self.names.insert(name.clone(), id);
         }
 
-        self.infos.push(ComponentInfo::from_desc(desc.name, desc.shape));
+        self.infos
+            .push(ComponentInfo::from_desc(desc.name, desc.shape));
         Ok(id)
     }
 }

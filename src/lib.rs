@@ -2,6 +2,7 @@ extern crate self as xecs;
 
 mod archetype;
 mod archetypes;
+mod commands;
 mod component;
 mod ecs;
 mod id;
@@ -22,20 +23,21 @@ pub use linkme as __linkme;
 
 #[doc(hidden)]
 pub use archetype::TableData;
+pub use commands::{CommandBuffer, Commands};
 pub use component::{
     COMPONENT_KEYS, Component, ComponentDesc, ComponentId, ComponentInfo, ComponentKey, DataOf,
     registry::RegisterError, signature::Signature, static_components,
 };
-pub use ecs::{Ecs, EcsGetError};
+pub use ecs::Ecs;
 pub use id::{
     Id,
     allocator::{IdsExhausted, NotAlive},
 };
 pub use opt::Opt;
 pub use query::{
-    EcsMismatch, Query, QueryGetError,
-    access::{AccessError, AccessSet},
-    data::{QueryData, ReadOnlyData, SliceData},
+    EcsMismatch, GetError, Query, QueryGetError,
+    access::{Access, Target},
+    data::{Foreign, QueryData, ReadOnlyData, SliceData},
     filter::{QueryFilter, With, Without},
 };
 pub use row::{RowBuf, RowError};

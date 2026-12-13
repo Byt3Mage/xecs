@@ -23,7 +23,7 @@ declare_id!(TableId, "T");
 /// A static table declared with `schema!`.
 #[derive(Debug)]
 pub struct TableKey {
-    slot: KeySlot,
+    slot: &'static KeySlot,
     path: &'static str,
     aliases: &'static [&'static str],
     shape: &'static Shape,
@@ -32,12 +32,13 @@ pub struct TableKey {
 impl TableKey {
     #[doc(hidden)]
     pub const fn new(
+        slot: &'static KeySlot,
         path: &'static str,
         aliases: &'static [&'static str],
         shape: &'static Shape,
     ) -> Self {
         Self {
-            slot: KeySlot::new(),
+            slot,
             path,
             aliases,
             shape,
@@ -83,7 +84,7 @@ impl StaticKey for TableKey {
 
     #[inline]
     fn slot(&self) -> &KeySlot {
-        &self.slot
+        self.slot
     }
 
     #[inline]
@@ -118,12 +119,17 @@ pub fn static_tables() -> &'static [&'static TableKey] {
 /// - `Self::SHAPE` is a structure listing every field of `Self`, none
 ///   zero-sized.
 /// - `KEY` is in `TABLE_KEYS`, with `Self::SHAPE` as its shape.
-/// - `cols` and `cols_mut` view column `i` as the field `i` of `SHAPE`.
+/// - `cols`, `cols_mut`, `row_ref`, and `row_mut` view column `i` as the
+///   field `i` of `SHAPE`.
 pub unsafe trait TableDef: Native {
     /// A shared slice of each column, named by its field.
     type Cols<'a>;
     /// A unique slice of each column, named by its field.
     type ColsMut<'a>;
+    /// A shared reference to each field of one row.
+    type Ref<'a>;
+    /// A unique reference to each field of one row.
+    type Mut<'a>;
 
     #[doc(hidden)]
     const KEY: &'static TableKey;
@@ -138,6 +144,17 @@ pub unsafe trait TableDef: Native {
     /// them while the result lives.
     #[doc(hidden)]
     unsafe fn cols_mut(data: &TableData) -> Self::ColsMut<'_>;
+
+    /// # Safety
+    /// `data` holds the columns of this table, and `row` is one of its rows.
+    #[doc(hidden)]
+    unsafe fn row_ref(data: &TableData, row: u32) -> Self::Ref<'_>;
+
+    /// # Safety
+    /// `data` holds the columns of this table, `row` is one of its rows, and
+    /// nothing else accesses that row while the result lives.
+    #[doc(hidden)]
+    unsafe fn row_mut(data: &TableData, row: u32) -> Self::Mut<'_>;
 }
 
 /// Fails compilation unless every field of `shape`, a structure, has a size.
@@ -306,8 +323,13 @@ impl Table {
 
     /// The row of `id`, if the table holds one.
     #[inline(always)]
-    fn row(&self, id: Id) -> Option<u32> {
+    pub(crate) fn row(&self, id: Id) -> Option<u32> {
         find(&self.index, self.data.ids(), id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn data(&self) -> &TableData {
+        &self.data
     }
 
     /// Copies the row at `src`, one value of `shape`, into `id`'s row,

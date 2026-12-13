@@ -102,7 +102,10 @@ fn c_repr_offsets_point_at_the_fields() {
     assert_eq!(tag(&value), 1);
     assert_eq!(read::<_, Id>(&value, &vs[1].fields[0]), id(5));
 
-    let value = StateC::Waiting { ticks: 7, from: id(9) };
+    let value = StateC::Waiting {
+        ticks: 7,
+        from: id(9),
+    };
     assert_eq!(tag(&value), 2);
     let f = vs[2].fields;
     assert_eq!((f[0].name, f[1].name), ("ticks", "from"));
@@ -117,7 +120,10 @@ fn primitive_repr_offsets_point_at_the_fields() {
     let value = StatePrim::Chasing(id(5));
     assert_eq!(read::<_, Id>(&value, &vs[1].fields[0]), id(5));
 
-    let value = StatePrim::Waiting { ticks: 7, from: id(9) };
+    let value = StatePrim::Waiting {
+        ticks: 7,
+        from: id(9),
+    };
     assert_eq!(read::<_, u32>(&value, &vs[2].fields[0]), 7);
     assert_eq!(read::<_, Id>(&value, &vs[2].fields[1]), id(9));
 }
@@ -133,7 +139,10 @@ fn primitive_repr_packs_fields_after_the_tag() {
 fn discriminants_follow_rust_rules() {
     let (t, vs) = variants(Discriminants::SHAPE);
     assert_eq!(t, Tag::U16);
-    assert_eq!(vs.iter().map(|v| v.value).collect::<Vec<_>>(), [0, 10, 11, 40, 41]);
+    assert_eq!(
+        vs.iter().map(|v| v.value).collect::<Vec<_>>(),
+        [0, 10, 11, 40, 41]
+    );
 }
 
 #[test]

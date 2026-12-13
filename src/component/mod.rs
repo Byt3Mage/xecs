@@ -2,13 +2,12 @@ use std::{borrow::Cow, sync::LazyLock};
 
 use crate::{
     Shape,
-    archetypes::{ArchetypeId, ArchetypeList},
-    id::allocator::IdRecord,
+    archetypes::ArchetypeId,
     macros::declare_id,
     memory::RowLayout,
     repr::{Conversion, Repr},
     type_meta::{HasMeta, TypeMeta},
-    utils::{KeySlot, StaticKey, Statics},
+    utils::{KeySlot, StaticKey, Statics, str_eq},
 };
 
 pub mod registry;
@@ -124,27 +123,6 @@ impl ComponentKey {
         }
         None
     }
-}
-
-/// Whether `a` and `b` hold the same bytes.
-const fn str_eq(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let mut i = 0;
-
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-
-    true
 }
 
 impl std::fmt::Display for ComponentKey {
@@ -289,46 +267,4 @@ impl ComponentInfo {
             self.archetypes.insert(pos, archetype);
         }
     }
-}
-
-/// The value of `comp` at `r`, or `None` when `r`'s archetype lacks it.
-/// Fails to compile for zero-sized `T`: tags hold no value.
-///
-/// # Safety
-/// `r` is live, and `comp` stores values of `T`.
-#[inline(always)]
-pub(crate) unsafe fn get<T>(
-    archetypes: &ArchetypeList,
-    r: IdRecord,
-    comp: ComponentId,
-) -> Option<&T> {
-    const { assert!(size_of::<T>() > 0, "tags hold no value") };
-    Some(unsafe {
-        archetypes[r.archetype]
-            .column_of(comp)?
-            .row(r.row)
-            .cast()
-            .as_ref()
-    })
-}
-
-/// The value of `comp` at `r`, or `None` when `r`'s archetype lacks it.
-/// Fails to compile for zero-sized `T`: tags hold no value.
-///
-/// # Safety
-/// `r` is live, `comp` stores values of `T`, and nothing else borrows the value.
-#[inline(always)]
-pub(crate) unsafe fn get_mut<T>(
-    archetypes: &mut ArchetypeList,
-    r: IdRecord,
-    comp: ComponentId,
-) -> Option<&mut T> {
-    const { assert!(size_of::<T>() > 0, "tags hold no value") };
-    Some(unsafe {
-        archetypes[r.archetype]
-            .column_of(comp)?
-            .row(r.row)
-            .cast()
-            .as_mut()
-    })
 }

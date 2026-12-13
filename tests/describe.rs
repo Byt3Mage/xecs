@@ -76,8 +76,14 @@ fn nested_describers() {
 #[test]
 fn tuple_struct_fields() {
     let f = fields(WrapperShape::SHAPE);
-    assert_eq!((f[0].name, f[0].offset), ("0", offset_of!(foreign::Wrapper, 0)));
-    assert_eq!((f[1].name, f[1].offset), ("1", offset_of!(foreign::Wrapper, 1)));
+    assert_eq!(
+        (f[0].name, f[0].offset),
+        ("0", offset_of!(foreign::Wrapper, 0))
+    );
+    assert_eq!(
+        (f[1].name, f[1].offset),
+        ("1", offset_of!(foreign::Wrapper, 1))
+    );
 }
 
 #[test]

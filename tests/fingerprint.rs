@@ -118,7 +118,10 @@ fn leaf_kinds_are_distinct() {
 
 #[test]
 fn array_length_is_part_of_both() {
-    let (a, b) = (<[u8; 4]>::SHAPE.fingerprint(), <[u8; 5]>::SHAPE.fingerprint());
+    let (a, b) = (
+        <[u8; 4]>::SHAPE.fingerprint(),
+        <[u8; 5]>::SHAPE.fingerprint(),
+    );
     assert_ne!(a.logical, b.logical);
     assert_ne!(a.physical, b.physical);
 }
@@ -151,7 +154,10 @@ enum CSingle {
 
 #[test]
 fn fingerprints_follow_layout_not_attributes() {
-    assert_eq!(PrimSingle::SHAPE.fingerprint(), CSingle::SHAPE.fingerprint());
+    assert_eq!(
+        PrimSingle::SHAPE.fingerprint(),
+        CSingle::SHAPE.fingerprint()
+    );
     assert!(PrimSingle::SHAPE.physically_eq(CSingle::SHAPE));
 }
 
@@ -165,7 +171,10 @@ fn variant_names_are_logical() {
 
 #[test]
 fn physically_eq_matches_equal_layouts() {
-    static FIELDS: [Field; 2] = [Field::new("b", 4, u16::SHAPE), Field::new("a", 0, u32::SHAPE)];
+    static FIELDS: [Field; 2] = [
+        Field::new("b", 4, u16::SHAPE),
+        Field::new("a", 0, u32::SHAPE),
+    ];
     let reordered = Shape::structure(8, 4, &FIELDS);
 
     assert_eq!(reordered.fingerprint(), Ab::SHAPE.fingerprint());
@@ -178,6 +187,9 @@ fn physically_eq_matches_equal_layouts() {
 #[test]
 #[should_panic(expected = "fields share a name")]
 fn repeated_field_names_are_rejected() {
-    static FIELDS: [Field; 2] = [Field::new("a", 0, u32::SHAPE), Field::new("a", 4, u32::SHAPE)];
+    static FIELDS: [Field; 2] = [
+        Field::new("a", 0, u32::SHAPE),
+        Field::new("a", 4, u32::SHAPE),
+    ];
     Shape::structure(8, 4, &FIELDS);
 }

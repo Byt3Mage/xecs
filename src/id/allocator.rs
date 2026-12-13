@@ -1,4 +1,7 @@
-use std::num::NonZeroU32;
+use std::{
+    num::NonZeroU32,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::{archetypes::ArchetypeId, id::Id};
 
@@ -46,9 +49,16 @@ const _: () = assert!(size_of::<Entry>() == 16);
 /// Live ids by index. An id is live when its index's entry has its version
 /// and an archetype. Free indices are kept in `free`, most recently freed
 /// last, and reused before new ones are created.
+///
+/// Ids can be reserved through a shared reference. The `n`th reservation
+/// since the last `settle` takes the `n`th free index from the top of
+/// `free`, then fresh indices from `entries.len()`. A reserved id is not
+/// live until `settle`, which must run before `free` or `entries` change.
 pub(crate) struct IdAllocator {
     entries: Vec<Entry>,
     free: Vec<u32>,
+    /// Ids reserved since the last `settle`.
+    reserved: AtomicU64,
 }
 
 impl IdAllocator {
@@ -56,6 +66,7 @@ impl IdAllocator {
         Self {
             entries: vec![],
             free: vec![],
+            reserved: AtomicU64::new(0),
         }
     }
 
@@ -107,7 +118,7 @@ impl IdAllocator {
         self.entry(id).is_some()
     }
 
-    /// Fails unless `n` more ids can be allocated.
+    /// Fails unless `n` more ids can be allocated. No ids are reserved.
     pub(crate) fn ensure_available(&self, n: u32) -> Result<(), IdsExhausted> {
         let fresh = (u32::MAX).saturating_sub(self.entries.len() as u32);
         let available = (self.free.len() as u32).saturating_add(fresh);
@@ -118,7 +129,58 @@ impl IdAllocator {
         }
     }
 
-    /// Allocates a live id whose row `f` creates.
+    /// Reserves an id that becomes live at the next `settle`.
+    pub(crate) fn reserve(&self) -> Result<Id, IdsExhausted> {
+        let n = self.reserved.fetch_add(1, Ordering::Relaxed) as usize;
+
+        match self.free.len().checked_sub(n + 1) {
+            Some(i) => {
+                let index = self.free[i];
+                Ok(Id::new(index, self.entries[index as usize].version))
+            }
+            None => {
+                let index = self.entries.len() + (n - self.free.len());
+                let index = u32::try_from(index).map_err(|_| IdsExhausted)?;
+                Ok(Id::new(index, NonZeroU32::MIN))
+            }
+        }
+    }
+
+    /// Whether ids were reserved since the last `settle`.
+    #[inline(always)]
+    pub(crate) fn has_reserved(&mut self) -> bool {
+        *self.reserved.get_mut() != 0
+    }
+
+    /// Makes every reserved id live, with the row `f` creates for it.
+    /// Reservations past the last index were refused and create nothing.
+    pub(crate) fn settle(&mut self, mut f: impl FnMut(Id) -> IdRecord) {
+        let n = std::mem::take(self.reserved.get_mut()) as usize;
+        let from_free = n.min(self.free.len());
+
+        for index in self.free.drain((self.free.len() - from_free)..) {
+            let entry = &mut self.entries[index as usize];
+            let r = f(Id::new(index, entry.version));
+            entry.archetype = Some(r.archetype);
+            entry.row = r.row;
+        }
+
+        let start = self.entries.len();
+        let end = (start + (n - from_free)).min((u32::MAX as usize) + 1);
+
+        for index in start..end {
+            let id = Id::new(index as u32, NonZeroU32::MIN);
+            let r = f(id);
+            self.entries.push(Entry {
+                version: id.version,
+                archetype: Some(r.archetype),
+                row: r.row,
+                flags: EntryFlags::empty(),
+            });
+        }
+    }
+
+    /// Allocates a live id whose row `f` creates. No ids are reserved.
     pub(crate) fn new_id(&mut self, f: impl FnOnce(Id) -> IdRecord) -> Result<Id, IdsExhausted> {
         if let Some(&index) = self.free.last() {
             let entry = &mut self.entries[index as usize];
@@ -142,7 +204,8 @@ impl IdAllocator {
         Ok(id)
     }
 
-    /// Kills `id`, returning where its row was and its flags.
+    /// Kills `id`, returning where its row was and its flags. No ids are
+    /// reserved.
     pub(crate) fn remove_id(&mut self, id: Id) -> Result<(IdRecord, EntryFlags), NotAlive> {
         let entry = self
             .entries
@@ -237,5 +300,32 @@ mod tests {
             }
             assert_eq!(ids.num_live() as usize, live.len());
         }
+    }
+
+    #[test]
+    fn reserved_ids_take_free_then_fresh_indices() {
+        let mut ids = IdAllocator::new();
+        let a = ids.new_id(|_| record(0)).unwrap();
+        let b = ids.new_id(|_| record(1)).unwrap();
+        ids.remove_id(a).unwrap();
+        ids.remove_id(b).unwrap();
+
+        let reserved: Vec<Id> = (0..4).map(|_| ids.reserve().unwrap()).collect();
+        assert_eq!(reserved[0], Id::new(b.index, b.next_version()));
+        assert_eq!(reserved[1], Id::new(a.index, a.next_version()));
+        assert_eq!((reserved[2].index, reserved[3].index), (2, 3));
+        assert!(reserved.iter().all(|&id| !ids.is_alive(id)));
+
+        assert!(ids.has_reserved());
+        let mut row = 10;
+        ids.settle(|_| {
+            row += 1;
+            record(row)
+        });
+
+        assert!(!ids.has_reserved());
+        assert!(reserved.iter().all(|&id| ids.is_alive(id)));
+        assert_eq!(ids.num_live(), 4);
+        assert_eq!(ids.new_id(|_| record(20)).unwrap().index, 4);
     }
 }

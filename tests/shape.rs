@@ -31,7 +31,9 @@ fn unit_is_an_empty_dense_struct() {
 #[test]
 fn tuple_fields_use_real_offsets() {
     type T = (u8, u32, u16);
-    let Kind::Struct(fields) = T::SHAPE.kind() else { panic!("tuple is a struct") };
+    let Kind::Struct(fields) = T::SHAPE.kind() else {
+        panic!("tuple is a struct")
+    };
 
     assert_eq!(fields.len(), 3);
     assert_eq!(T::SHAPE.size(), size_of::<T>());
@@ -146,7 +148,10 @@ fn c_like_union_with_full_tag_is_dense() {
 #[test]
 #[should_panic(expected = "fields overlap")]
 fn overlapping_fields_rejected() {
-    static FIELDS: [Field; 2] = [Field::new("a", 0, u32::SHAPE), Field::new("b", 2, u16::SHAPE)];
+    static FIELDS: [Field; 2] = [
+        Field::new("a", 0, u32::SHAPE),
+        Field::new("b", 2, u16::SHAPE),
+    ];
     Shape::structure(4, 4, &FIELDS);
 }
 

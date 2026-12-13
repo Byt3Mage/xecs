@@ -23,7 +23,11 @@ fn id(index: u32) -> Id {
 fn to_reprs<V: Copy, R: Copy>(c: Conversion, values: &[V]) -> Vec<R> {
     let mut out = Vec::<R>::with_capacity(values.len());
     unsafe {
-        c.to_repr(values.as_ptr().cast(), out.as_mut_ptr().cast(), values.len());
+        c.to_repr(
+            values.as_ptr().cast(),
+            out.as_mut_ptr().cast(),
+            values.len(),
+        );
         out.set_len(values.len());
     }
     out
@@ -56,7 +60,11 @@ fn converted_components_have_a_conversion() {
 #[test]
 fn runs_round_trip_through_the_repr() {
     let c = Facing::KEY.conversion().unwrap();
-    let values = [glam::Vec3A::X, glam::Vec3A::new(1.0, 2.0, 3.0), glam::Vec3A::ZERO];
+    let values = [
+        glam::Vec3A::X,
+        glam::Vec3A::new(1.0, 2.0, 3.0),
+        glam::Vec3A::ZERO,
+    ];
 
     let reprs: Vec<[f32; 3]> = to_reprs(c, &values);
     assert_eq!(reprs, [[1.0, 0.0, 0.0], [1.0, 2.0, 3.0], [0.0, 0.0, 0.0]]);
@@ -81,7 +89,10 @@ fn options_convert_to_opt() {
 fn failed_conversion_reports_its_row() {
     let c = Count::KEY.conversion().unwrap();
     let reprs = [3u32, 9, 0, 4];
-    assert_eq!(from_reprs::<u32, NonZeroU32>(c, &reprs), Err(ConvertError { row: 2 }));
+    assert_eq!(
+        from_reprs::<u32, NonZeroU32>(c, &reprs),
+        Err(ConvertError { row: 2 })
+    );
     assert_eq!(
         from_reprs::<u32, NonZeroU32>(c, &[1, 2]).unwrap(),
         [NonZeroU32::new(1).unwrap(), NonZeroU32::new(2).unwrap()]
@@ -92,5 +103,9 @@ fn failed_conversion_reports_its_row() {
 fn empty_runs_convert() {
     let c = Facing::KEY.conversion().unwrap();
     assert!(to_reprs::<glam::Vec3A, [f32; 3]>(c, &[]).is_empty());
-    assert!(from_reprs::<[f32; 3], glam::Vec3A>(c, &[]).unwrap().is_empty());
+    assert!(
+        from_reprs::<[f32; 3], glam::Vec3A>(c, &[])
+            .unwrap()
+            .is_empty()
+    );
 }

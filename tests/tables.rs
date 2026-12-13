@@ -74,7 +74,7 @@ fn put_row_and_evict() -> Result<(), Box<dyn Error>> {
             target: a
         })
     );
-    assert_eq!(*ecs.get::<Amount>(a)?, 9.0);
+    assert_eq!(*ecs.get::<&Amount>(a)?, 9.0);
 
     assert!(ecs.evict::<Threat>(a));
     assert!(!ecs.evict::<Threat>(a));

@@ -10,9 +10,35 @@ use crate::{
     id::{Id, allocator::NotAlive},
 };
 
-use access::{AccessError, AccessSet};
 use data::{QueryData, ReadOnlyData, SliceData};
 use filter::QueryFilter;
+
+/// Error returned when fetching one id fails.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum GetError {
+    #[error(transparent)]
+    NotAlive(#[from] NotAlive),
+    #[error("id does not match the query")]
+    NoMatch,
+}
+
+/// What `D` fetches from `id`.
+///
+/// # Safety
+/// The caller holds the access `D` reports for `'w`.
+#[inline]
+pub(crate) unsafe fn fetch_one<'w, D: QueryData>(
+    ecs: &'w Ecs,
+    id: Id,
+) -> Result<D::Value<'w>, GetError> {
+    let r = ecs.ids.row(id)?;
+    let archetype = &ecs.archetypes.list[r.archetype];
+    let state = D::resolve(archetype).ok_or(GetError::NoMatch)?;
+    // SAFETY:
+    // - `state` was resolved for `id`'s archetype, and `r.row` is its row.
+    // - the caller holds `D`'s access.
+    Ok(unsafe { D::fetch_row(D::fetch(state, ecs, archetype), r.row as usize) })
+}
 
 /// Error returned when fetching one id from a query fails.
 #[derive(Debug, thiserror::Error)]
@@ -32,10 +58,11 @@ pub struct EcsMismatch {
     pub received: u32,
 }
 
-/// A cached archetype query fetching `D` from every entity whose archetype matches
-/// `D` and `F`.
+/// A cached archetype query fetching `D` from every id whose archetype matches
+/// `D` and `F`. A `D` that writes something it also reads or writes elsewhere
+/// fails to compile.
 ///
-/// The query does not borrow the [`Ecs`]; it is passed to each run. ArchetypeList
+/// The query does not borrow the [`Ecs`]; it is passed to each run. Archetypes
 /// are never removed, so each run only checks archetypes created since the last.
 pub struct Query<D: QueryData, F: QueryFilter = ()> {
     ecs_id: u32,
@@ -47,15 +74,15 @@ pub struct Query<D: QueryData, F: QueryFilter = ()> {
 }
 
 impl<D: QueryData, F: QueryFilter> Query<D, F> {
-    /// Validates `D`'s access and creates an empty query for `ecs`.
-    pub fn new(ecs: &Ecs) -> Result<Self, AccessError> {
-        D::access(&mut AccessSet::default())?;
-        Ok(Self {
+    /// Creates an empty query for `ecs`.
+    pub fn new(ecs: &Ecs) -> Self {
+        const { access::check(&D::ACCESS) };
+        Self {
             ecs_id: ecs.ecs_id(),
             matched: vec![],
             slots: vec![],
             marker: PhantomData,
-        })
+        }
     }
 
     /// Checks every archetype created since the last update.
@@ -101,7 +128,7 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
             }
 
             // SAFETY: `state` was resolved for this archetype.
-            let fetch = unsafe { D::fetch(state, archetype) };
+            let fetch = unsafe { D::fetch(state, ecs, archetype) };
 
             for row in 0..len {
                 // SAFETY:
@@ -133,7 +160,7 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
             // - `state` was resolved for this archetype
             // - `len` is its row count
             // - caller holds `D`'s access
-            f(unsafe { D::slice(D::fetch(state, archetype), len) });
+            f(unsafe { D::slice(D::fetch(state, ecs, archetype), len) });
         }
     }
 
@@ -148,13 +175,13 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
         let Some(Some(slot)) = self.slots.get(idx) else {
             return Err(QueryGetError::NoMatch);
         };
-        let (tid, state) = self.matched[*slot as usize];
-        let archetype = &ecs.archetypes.list[tid];
+        let (aid, state) = self.matched[*slot as usize];
+        let archetype = &ecs.archetypes.list[aid];
         // SAFETY:
         // - `state` was resolved for this archetype,
         // - `r.row` is a live row
         // - caller holds `D`'s access.
-        Ok(unsafe { D::fetch_row(D::fetch(state, archetype), r.row as usize) })
+        Ok(unsafe { D::fetch_row(D::fetch(state, ecs, archetype), r.row as usize) })
     }
 
     /// Calls `f` with the item of every matched row.
