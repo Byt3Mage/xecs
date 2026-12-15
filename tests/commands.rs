@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{CommandBuffer, Ecs, Id, insert, remove, schema};
+use xecs::{CommandBuffer, Id, Storage, insert, remove, schema};
 
 schema! {
     namespace test::commands;
@@ -15,7 +15,7 @@ schema! {
 
 #[test]
 fn commands_apply_in_order() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let a = insert!(ecs, { Mana: 1 })?;
     let mut buf = CommandBuffer::new();
 
@@ -40,7 +40,7 @@ fn commands_apply_in_order() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn reserved_ids_are_live_only_after_apply() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let mut buf = CommandBuffer::new();
 
     let mut cmds = buf.record(&ecs);
@@ -60,7 +60,7 @@ fn reserved_ids_are_live_only_after_apply() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn reserved_ids_reuse_freed_indices() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let a = ecs.insert_empty()?;
     ecs.delete(a)?;
 
@@ -78,7 +78,7 @@ fn reserved_ids_reuse_freed_indices() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn direct_creation_settles_reserved_ids() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let a = ecs.insert_empty()?;
     ecs.delete(a)?;
 
@@ -102,7 +102,7 @@ fn direct_creation_settles_reserved_ids() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn commands_on_dead_ids_do_nothing_and_are_counted() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let a = insert!(ecs, { Mana: 1 })?;
     let b = insert!(ecs, { Mana: 2 })?;
     let mut buf = CommandBuffer::new();
@@ -124,7 +124,7 @@ fn commands_on_dead_ids_do_nothing_and_are_counted() -> Result<(), Box<dyn Error
 
 #[test]
 fn deleted_and_evicted_through_commands() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let a = insert!(ecs, { Mana: 1 })?;
     let b = insert!(ecs, { Mana: 2 })?;
     ecs.put(a, Link { to: b })?;
@@ -145,7 +145,7 @@ fn deleted_and_evicted_through_commands() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn threads_record_into_their_own_buffers() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let mut freed = [Id::new(0, std::num::NonZeroU32::MIN); 50];
     ecs.insert_many::<Player>(&mut freed, |_, _| Player)?;
     for id in freed {

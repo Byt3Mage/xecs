@@ -194,3 +194,25 @@ fn variant_fields_accept_handles() {
         glam::Vec3::new(1.0, 2.0, 3.0)
     );
 }
+
+#[derive(Clone, Copy, Native)]
+#[repr(C, u8)]
+#[allow(dead_code)]
+enum Renamed {
+    #[native(alias = Waiting, alias = Paused)]
+    Idle,
+    Moving {
+        #[native(alias = x)]
+        dx: i16,
+    },
+}
+
+#[test]
+fn variant_aliases_are_recorded() {
+    let xecs::shape::Kind::Union(_, variants) = Renamed::SHAPE.kind() else {
+        panic!("expected a union shape");
+    };
+    assert_eq!(variants[0].aliases, ["Waiting", "Paused"]);
+    assert!(variants[1].aliases.is_empty());
+    assert_eq!(variants[1].fields[0].aliases, ["x"]);
+}

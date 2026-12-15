@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{Ecs, Id, SliceData, insert, remove, schema, set};
+use xecs::{Id, SliceData, Storage, insert, remove, schema, set};
 
 schema! {
     namespace test::write;
@@ -13,7 +13,7 @@ schema! {
 
 set!(pub Stats = (Hp, Mana, Level));
 
-fn archetypes_with<D: SliceData>(ecs: &mut Ecs) -> Result<usize, Box<dyn Error>> {
+fn archetypes_with<D: SliceData>(ecs: &mut Storage) -> Result<usize, Box<dyn Error>> {
     let mut n = 0;
     ecs.query::<D>().each_archetype(ecs, |_| n += 1)?;
     Ok(n)
@@ -21,7 +21,7 @@ fn archetypes_with<D: SliceData>(ecs: &mut Ecs) -> Result<usize, Box<dyn Error>>
 
 #[test]
 fn single_component_with_value() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Mana: 4 + 1 })?;
     let b = insert!(ecs, { Mana: 9, })?;
@@ -37,7 +37,7 @@ fn single_component_with_value() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn single_tag() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Player })?;
 
@@ -49,7 +49,7 @@ fn single_tag() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn values_and_tags_mix() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Player, Mana: 2, Hp: 3.0, Level: 4 })?;
 
@@ -63,7 +63,7 @@ fn values_and_tags_mix() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn field_order_does_not_matter() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Hp: 1.5, Mana: 2 })?;
     let b = insert!(ecs, { Mana: 3, Hp: 4.5 })?;
@@ -79,7 +79,7 @@ fn field_order_does_not_matter() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn writes_overwrite_and_add() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Mana: 7, Hp: 2.0 })?;
     insert!(ecs, a, { Mana: 1, Player })?;
@@ -97,7 +97,7 @@ fn writes_overwrite_and_add() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn values_from_locals_and_blocks() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let base = 10;
 
     let a = insert!(ecs, {
@@ -118,7 +118,7 @@ fn values_from_locals_and_blocks() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn named_sets_insert_write_and_remove() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = ecs.insert::<Stats>((1.0, 2, 3))?;
     let b = insert!(ecs, { Player })?;
@@ -151,7 +151,7 @@ fn named_sets_insert_write_and_remove() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn removing_absent_components_does_nothing() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Mana: 3 })?;
     remove!(ecs, a, { Hp })?;
@@ -165,7 +165,7 @@ fn removing_absent_components_does_nothing() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn removing_everything_keeps_the_row() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Mana: 3, Player })?;
     remove!(ecs, a, { Mana, Player })?;
@@ -182,7 +182,7 @@ fn removing_everything_keeps_the_row() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn empty_ids_take_writes() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = ecs.insert_empty()?;
     let b = ecs.insert_empty()?;
@@ -198,7 +198,7 @@ fn empty_ids_take_writes() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn insert_many_fills_every_slot() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let mut ids = [Id::new(0, std::num::NonZeroU32::MIN); 5];
 
     ecs.insert_many::<Stats>(&mut ids, |i, _| (i as f32, i as u32, 0))?;
@@ -218,7 +218,7 @@ fn insert_many_fills_every_slot() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn writes_to_dead_ids_fail() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Mana: 3 })?;
     ecs.delete(a)?;
@@ -233,7 +233,7 @@ fn writes_to_dead_ids_fail() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn deleting_keeps_other_rows_intact() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Mana: 1, Hp: 1.0 })?;
     let b = insert!(ecs, { Mana: 2, Hp: 2.0 })?;

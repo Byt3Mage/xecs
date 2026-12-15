@@ -1,4 +1,4 @@
-use xecs::{Ecs, schema};
+use xecs::{Database, schema};
 
 schema! {
     namespace test::table_collision;
@@ -14,5 +14,5 @@ schema! {
     expected = "static table `test::table_collision::Timer`: `test::table_collision::Cooldown` is already table"
 )]
 fn alias_matching_a_table_name_is_rejected_at_boot() {
-    let _ = Ecs::new();
+    let _ = Database::new();
 }

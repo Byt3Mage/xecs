@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{Ecs, With, Without, insert, remove, schema};
+use xecs::{Storage, With, Without, insert, remove, schema};
 
 schema! {
     namespace test::tags;
@@ -13,7 +13,7 @@ schema! {
 
 #[test]
 fn tags_have_no_column() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let a = insert!(ecs, { Player, Health: 10.0, Frozen, Position: (1, 2) })?;
     let b = insert!(ecs, { Health: 20.0, Position: (3, 4) })?;
@@ -56,7 +56,7 @@ fn tags_have_no_column() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn tag_sets_filter_together() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
 
     let _ = insert!(ecs, { Player, Frozen, Health: 1.0 })?;
     let _ = insert!(ecs, { Player, Health: 2.0 })?;

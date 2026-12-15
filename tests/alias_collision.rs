@@ -1,4 +1,4 @@
-use xecs::{Ecs, schema};
+use xecs::{Database, schema};
 
 schema! {
     namespace test::collision;
@@ -14,5 +14,5 @@ schema! {
     expected = "static component `test::collision::Vitality`: `test::collision::Health` is already component"
 )]
 fn alias_matching_a_name_is_rejected_at_boot() {
-    let _ = Ecs::new();
+    let _ = Database::new();
 }

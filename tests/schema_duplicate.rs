@@ -1,4 +1,4 @@
-use xecs::{Ecs, schema};
+use xecs::{Database, schema};
 
 mod a {
     xecs::schema! {
@@ -19,5 +19,5 @@ schema! {
     expected = "static component `test::duplicate::Health`: `test::duplicate::Health` is already component"
 )]
 fn duplicate_names_are_rejected_at_boot() {
-    let _ = Ecs::new();
+    let _ = Database::new();
 }

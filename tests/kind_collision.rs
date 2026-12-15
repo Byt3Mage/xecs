@@ -1,4 +1,4 @@
-use xecs::{Ecs, schema};
+use xecs::{Database, schema};
 
 mod tables {
     xecs::schema! {
@@ -19,5 +19,5 @@ schema! {
     expected = "static table `test::kinds::Health`: `test::kinds::Health` is already component"
 )]
 fn a_table_and_a_component_share_no_name() {
-    let _ = Ecs::new();
+    let _ = Database::new();
 }

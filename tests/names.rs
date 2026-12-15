@@ -1,7 +1,4 @@
-use xecs::{
-    ComponentDesc, Def, Ecs, NameError, NewTableError, NewTypeError, RegisterError, TableLayout,
-    schema,
-};
+use xecs::{Database, DeclareError, Def, NameError, RowStorage, schema};
 
 schema! {
     namespace test::names;
@@ -12,38 +9,39 @@ schema! {
 
 #[test]
 fn every_kind_shares_one_tree() {
-    let mut ecs = Ecs::new();
-    let u32_shape = ecs.shape_of::<u32>();
-    let row = ecs.shape_of::<Ledger>();
+    let mut db = Database::new();
+    let u32_shape = db.schema_mut().shape_of::<u32>();
+    let row = db.schema_mut().shape_of::<Ledger>();
 
+    let schema = db.schema();
     assert!(matches!(
-        ecs.find_def("test::names::Health"),
+        schema.find("test::names::Health"),
         Some(Def::Component(_))
     ));
     assert!(matches!(
-        ecs.find_def("test::names::Ledger"),
+        schema.find("test::names::Ledger"),
         Some(Def::Table(_))
     ));
-    assert_eq!(ecs.find_def("test::names"), Some(Def::Namespace));
-    assert_eq!(ecs.find_def("test"), Some(Def::Namespace));
+    assert_eq!(schema.find("test::names"), Some(Def::Namespace));
+    assert_eq!(schema.find("test"), Some(Def::Namespace));
 
     assert!(matches!(
-        ecs.new_table("test::names::Health", row, TableLayout::Columns),
-        Err(NewTableError::Name(NameError::Taken {
+        db.declare_table("test::names::Health", &[], row, RowStorage::Columns, None),
+        Err(DeclareError::Name(NameError::Taken {
             by: Def::Component(_),
             ..
         }))
     ));
     assert!(matches!(
-        ecs.new_type("test::names::Ledger", u32_shape),
-        Err(NewTypeError::Name(NameError::Taken {
+        db.declare_type("test::names::Ledger", u32_shape),
+        Err(DeclareError::Name(NameError::Taken {
             by: Def::Table(_),
             ..
         }))
     ));
     assert!(matches!(
-        ecs.new_type("u32", u32_shape),
-        Err(NewTypeError::Name(NameError::Taken {
+        db.declare_type("u32", row),
+        Err(DeclareError::Name(NameError::Taken {
             by: Def::Type(_),
             ..
         }))
@@ -52,46 +50,67 @@ fn every_kind_shares_one_tree() {
 
 #[test]
 fn items_and_namespaces_do_not_overlap() {
-    let mut ecs = Ecs::new();
-    let u32_shape = ecs.shape_of::<u32>();
+    let mut db = Database::new();
+    let u32_shape = db.schema_mut().shape_of::<u32>();
 
-    let err = ecs.new_component(ComponentDesc::new("test::names::Health::Max", u32_shape));
+    let err = db.declare_component("test::names::Health::Max", &[], u32_shape, None);
     assert!(matches!(
         err,
-        Err(RegisterError::Name(NameError::Taken { name, by: Def::Component(_) }))
+        Err(DeclareError::Name(NameError::Taken { name, by: Def::Component(_) }))
             if &*name == "test::names::Health"
     ));
 
-    let err = ecs.new_component(ComponentDesc::new("test::names", u32_shape));
+    let err = db.declare_component("test::names", &[], u32_shape, None);
     assert!(matches!(
         err,
-        Err(RegisterError::Name(NameError::Taken {
+        Err(DeclareError::Name(NameError::Taken {
             by: Def::Namespace,
             ..
         }))
     ));
 
-    let err = ecs.new_component(ComponentDesc::new("mod::A", u32_shape).alias("mod::A::B"));
+    let err = db.declare_component("mod::A", &["mod::A::B"], u32_shape, None);
     assert!(matches!(
         err,
-        Err(RegisterError::Name(NameError::Taken {
+        Err(DeclareError::Name(NameError::Taken {
             by: Def::Namespace,
             ..
         }))
     ));
-    assert_eq!(ecs.find_def("mod"), None);
+    assert_eq!(db.schema().find("mod"), None);
 }
 
 #[test]
 fn namespaces_list_their_children() {
-    let ecs = Ecs::new();
-    let mut children: Vec<_> = ecs
-        .names()
+    let db = Database::new();
+    let schema = db.schema();
+
+    let mut children: Vec<_> = schema
         .children("test::names")
         .unwrap()
         .map(|(name, _)| name)
         .collect();
     children.sort_unstable();
     assert_eq!(children, ["Health", "Ledger"]);
-    assert!(ecs.names().children("test::names::Health").is_none());
+
+    assert!(schema.children("test::names::Health").is_none());
+    assert!(schema.children("test::missing").is_none());
+
+    let root: Vec<_> = schema.children("").unwrap().map(|(n, _)| n).collect();
+    assert!(root.contains(&"test"));
+    assert!(root.contains(&"u32"));
+    assert!(root.contains(&"Str"));
+}
+
+#[test]
+fn built_in_names_are_taken() {
+    let db = Database::new();
+    let schema = db.schema();
+    for name in [
+        "bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "Id",
+    ] {
+        assert!(matches!(schema.find(name), Some(Def::Type(_))), "{name}");
+    }
+    assert!(matches!(schema.find("Str"), Some(Def::Generic(_))));
+    assert!(matches!(schema.find("Opt"), Some(Def::Generic(_))));
 }

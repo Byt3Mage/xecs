@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{Ecs, GetError, Id, Rel, With, Without, combine, insert, release, schema};
+use xecs::{GetError, Id, Rel, Storage, With, Without, combine, insert, release, schema};
 
 schema! {
     namespace test::combine;
@@ -15,7 +15,7 @@ schema! {
 
 #[test]
 fn queries_look_each_other_up() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let leader = insert!(ecs, { Vel: 2.0, Mass: 10 })?;
     let a = insert!(ecs, { Pos: 0.0 })?;
     let b = insert!(ecs, { Pos: 1.0 })?;
@@ -55,7 +55,7 @@ fn queries_look_each_other_up() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn disjoint_filters_share_a_component() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let frozen = insert!(ecs, { Pos: 1.0, Frozen })?;
     let moving = insert!(ecs, { Pos: 1.0, Vel: 3.0 })?;
 
@@ -78,7 +78,7 @@ fn disjoint_filters_share_a_component() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn relations_combine_with_queries() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Ecs::new();
+    let mut ecs = Storage::new();
     let a = insert!(ecs, { Pos: 5.0 })?;
     let b = insert!(ecs, { Pos: 0.0 })?;
     ecs.relate::<Follows>(b, a)?;

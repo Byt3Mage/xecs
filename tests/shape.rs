@@ -1,5 +1,5 @@
 use xecs::{
-    Id, Native, Shape,
+    Id, Leaf, Native, Shape,
     shape::{Field, Kind, Tag, Variant},
 };
 
@@ -10,7 +10,7 @@ fn leaves_match_rust_layout() {
     assert_eq!(f32::SHAPE.size(), 4);
     assert_eq!(Id::SHAPE.size(), 8);
     assert_eq!(Id::SHAPE.align(), 8);
-    assert!(matches!(i16::SHAPE.kind(), Kind::I16));
+    assert!(matches!(i16::SHAPE.kind(), Kind::Leaf(Leaf::I16)));
 }
 
 #[test]
@@ -208,4 +208,34 @@ fn field_over_tag_rejected() {
     static FIELDS: [Field; 1] = [Field::new("0", 0, u8::SHAPE)];
     static VARIANTS: [Variant; 1] = [Variant::new("A", 0, &FIELDS)];
     Shape::union(2, 1, Tag::U8, &VARIANTS);
+}
+
+static CLASHING: [Field; 2] = [
+    Field::new("a", 0, u32::SHAPE).with_aliases(&["b"]),
+    Field::new("b", 4, u32::SHAPE),
+];
+
+static SELF_ALIASED: [Field; 1] = [Field::new("a", 0, u32::SHAPE).with_aliases(&["c", "c"])];
+
+#[test]
+#[should_panic(expected = "fields share a name")]
+fn an_alias_may_not_name_another_field() {
+    let _ = Shape::structure(8, 4, &CLASHING);
+}
+
+#[test]
+#[should_panic(expected = "a field's aliases repeat its names")]
+fn a_field_may_not_repeat_an_alias() {
+    let _ = Shape::structure(4, 4, &SELF_ALIASED);
+}
+
+static CLASHING_VARIANTS: [Variant; 2] = [
+    Variant::new("A", 0, &[]).with_aliases(&["B"]),
+    Variant::new("B", 1, &[]),
+];
+
+#[test]
+#[should_panic(expected = "union variants share a name")]
+fn a_variant_alias_may_not_name_another_variant() {
+    let _ = Shape::union(1, 1, Tag::U8, &CLASHING_VARIANTS);
 }

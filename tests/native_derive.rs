@@ -106,3 +106,49 @@ fn explicit_alignment_leaves_trailing_padding() {
     assert_eq!(Aligned::SHAPE.align(), 16);
     assert!(!Aligned::SHAPE.is_dense());
 }
+
+#[derive(Clone, Copy, Native)]
+struct Renamed {
+    #[native(alias = hp, alias = health)]
+    life: f32,
+    #[native(alias = owner)]
+    holder: Id,
+    count: u32,
+}
+
+#[derive(Clone, Copy, Native)]
+#[repr(C, u8)]
+#[allow(dead_code)]
+enum Order {
+    Hold,
+    Move {
+        #[native(alias = x)]
+        dx: i16,
+        dy: i16,
+    },
+}
+
+#[test]
+fn field_aliases_are_recorded() {
+    let f = fields(Renamed::SHAPE);
+    assert_eq!(f[0].aliases, ["hp", "health"]);
+    assert_eq!(f[1].aliases, ["owner"]);
+    assert!(f[2].aliases.is_empty());
+
+    let Kind::Union(_, variants) = Order::SHAPE.kind() else {
+        panic!("expected a union shape");
+    };
+    assert_eq!(variants[1].fields[0].aliases, ["x"]);
+    assert!(variants[1].fields[1].aliases.is_empty());
+}
+
+#[test]
+fn aliases_do_not_change_the_fingerprint() {
+    #[derive(Clone, Copy, Native)]
+    struct Plain {
+        life: f32,
+        holder: Id,
+        count: u32,
+    }
+    assert_eq!(Plain::SHAPE.fingerprint(), Renamed::SHAPE.fingerprint());
+}

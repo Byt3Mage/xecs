@@ -1,9 +1,8 @@
 use std::mem::offset_of;
 
 use xecs::{
-    DataType, Def, Ecs, Id, Native, bind,
+    DataType, Database, Def, Id, Native, ShapeKind, TYPE_KEYS, bind,
     shape::{Field, Kind},
-    static_types,
 };
 
 mod foreign {
@@ -24,7 +23,21 @@ bind! {
     pub Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
     pub Vec2 = glam::Vec2 { x: f32, y: f32 };
     Transform = foreign::Transform { pos: Vec3, scale: f32, owner: Id };
-    Wrapper = foreign::Wrapper { 0: u32, 1: u32 };
+    Wrapper = foreign::Wrapper { 0: u32, #[alias(second)] 1: u32 };
+}
+
+mod renamed {
+    #[derive(Clone, Copy)]
+    pub struct Point {
+        pub x: f32,
+        pub y: f32,
+    }
+}
+
+bind! {
+    namespace test::bind;
+
+    Point = renamed::Point { #[alias(left)] #[alias(across)] x: f32, y: f32 };
 }
 
 #[derive(Clone, Copy, Native)]
@@ -93,12 +106,33 @@ fn derive_uses_handle_for_foreign_field() {
 }
 
 #[test]
+fn field_aliases_are_recorded() {
+    let f = fields(Point::SHAPE);
+    assert_eq!(f[0].aliases, ["left", "across"]);
+    assert!(f[1].aliases.is_empty());
+    assert_eq!(fields(Wrapper::SHAPE)[1].aliases, ["second"]);
+
+    let mut db = Database::new();
+    let point = db.schema_mut().shape_of::<Point>();
+    let shape = db.schema().shape(point).unwrap();
+    let ShapeKind::Struct(fields) = shape.kind() else {
+        panic!("expected a struct shape");
+    };
+    assert_eq!(fields.find("across").unwrap().name(), "x");
+    assert_eq!(fields.find("y").unwrap().name(), "y");
+    assert!(fields.find("left").unwrap().answers_to("x"));
+    assert!(fields.find("z").is_none());
+}
+
+#[test]
 fn types_are_registered_by_path() {
-    let paths: Vec<_> = static_types().iter().map(|k| k.path()).collect();
+    let mut paths: Vec<_> = TYPE_KEYS.iter().map(|k| k.path()).collect();
+    paths.sort_unstable();
     assert_eq!(
         paths,
         [
             "test::bind::Body",
+            "test::bind::Point",
             "test::bind::Transform",
             "test::bind::Vec2",
             "test::bind::Vec3",
@@ -106,15 +140,16 @@ fn types_are_registered_by_path() {
         ]
     );
 
-    let mut ecs = Ecs::new();
-    let vec3 = ecs.shape_of::<Vec3>();
-    let body = ecs.shape_of::<Body>();
-    let u32_shape = ecs.shape_of::<u32>();
-    let id = ecs.shape_of::<Id>();
-    assert_eq!(ecs.find_def("test::bind::Vec3"), Some(Def::Type(vec3)));
-    assert_eq!(ecs.find_def("test::bind::Body"), Some(Def::Type(body)));
-    assert_eq!(ecs.find_def("u32"), Some(Def::Type(u32_shape)));
-    assert_eq!(ecs.find_def("Id"), Some(Def::Type(id)));
-    assert_eq!(ecs.find_def("test::bind"), Some(Def::Namespace));
-    assert_eq!(ecs.find_def("glam::Vec3"), None);
+    let mut db = Database::new();
+    let schema = db.schema_mut();
+    let vec3 = schema.shape_of::<Vec3>();
+    let body = schema.shape_of::<Body>();
+    let u32_shape = schema.shape_of::<u32>();
+    let id = schema.shape_of::<Id>();
+    assert_eq!(schema.find("test::bind::Vec3"), Some(Def::Type(vec3)));
+    assert_eq!(schema.find("test::bind::Body"), Some(Def::Type(body)));
+    assert_eq!(schema.find("u32"), Some(Def::Type(u32_shape)));
+    assert_eq!(schema.find("Id"), Some(Def::Type(id)));
+    assert_eq!(schema.find("test::bind"), Some(Def::Namespace));
+    assert_eq!(schema.find("glam::Vec3"), None);
 }

@@ -1,4 +1,4 @@
-use xecs::{Ecs, schema};
+use xecs::{Database, schema};
 
 schema! {
     namespace test::shared;
@@ -15,5 +15,5 @@ schema! {
     expected = "static component `test::shared::Plating`: `test::shared::Old` is already component"
 )]
 fn alias_shared_by_two_components_is_rejected_at_boot() {
-    let _ = Ecs::new();
+    let _ = Database::new();
 }
