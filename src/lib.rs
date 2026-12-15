@@ -3,6 +3,7 @@ extern crate self as xecs;
 mod commands;
 mod database;
 mod id;
+mod load;
 mod macros;
 mod memory;
 mod query;
@@ -18,6 +19,10 @@ pub use database::{Database, DeclareError, DynamicError, RowBuf};
 pub use id::{
     Id,
     allocator::{IdsExhausted, NotAlive},
+};
+pub use load::{
+    Broken, BrokenEdge, CaptureError, Dangling, DefKind, Inserted, InstantiateError, LoadError,
+    Loaded, Plan, PlanError, SaveError, TemplateId, TextError, Unbound, UnboundReason,
 };
 #[doc(hidden)]
 pub use memory::TableData;

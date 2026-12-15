@@ -86,6 +86,39 @@ impl<'a> VariantDecl<'a> {
     }
 }
 
+/// One field of a shape read back from saved data, at the offset it was
+/// saved with.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawField<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) aliases: &'a [&'a str],
+    pub(crate) offset: usize,
+    pub(crate) shape: ShapeId,
+}
+
+/// One variant of a union read back from saved data.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawVariant<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) aliases: &'a [&'a str],
+    pub(crate) value: u64,
+    pub(crate) fields: &'a [RawField<'a>],
+}
+
+/// The structure of a shape read back from saved data.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RawKind<'a> {
+    Leaf(Leaf),
+    Str,
+    Array(ShapeId, usize),
+    Struct(&'a [RawField<'a>]),
+    Union(Tag, &'a [RawVariant<'a>]),
+}
+
+/// A shape read back from saved data lays values out impossibly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Malformed;
+
 /// An interned shape. Children are other interned shapes, and names are
 /// symbols of the schema's strings.
 struct Node {
@@ -448,6 +481,137 @@ impl Shapes {
         )
     }
 
+    /// The shape laid out as `layout` and `kind` describe, as saved by
+    /// another process, checked so that every part of a value lies within
+    /// it: each leaf has its type's size, each field and element lies within
+    /// its parent, and each variant's fields lie after its tag.
+    pub(crate) fn raw(
+        &mut self,
+        strings: &mut Strings,
+        layout: Layout,
+        kind: RawKind<'_>,
+    ) -> Result<ShapeId, Malformed> {
+        let size = layout.size();
+        let (kind, flags, fingerprint) = match kind {
+            RawKind::Leaf(leaf) => {
+                let native = leaf.shape();
+                if native.layout().size() != size {
+                    return Err(Malformed);
+                }
+                (
+                    NodeKind::Leaf(leaf),
+                    Flags::leaf(leaf),
+                    native.fingerprint(),
+                )
+            }
+            RawKind::Str => {
+                if layout.align() != 1 {
+                    return Err(Malformed);
+                }
+                let flags = Flags {
+                    dense: true,
+                    validated: true,
+                    has_ids: false,
+                };
+                (NodeKind::Str(size), flags, str_print(size))
+            }
+            RawKind::Array(elem, len) => {
+                let e = self.nodes.get(elem).ok_or(Malformed)?;
+                if e.layout.size().checked_mul(len) != Some(size) {
+                    return Err(Malformed);
+                }
+                let print = array_print(e.fingerprint, len);
+                (NodeKind::Array(elem, len), e.flags, print)
+            }
+            RawKind::Struct(fields) => {
+                let fields = self.raw_fields(strings, fields, 0, size)?;
+                let mut flags = Flags {
+                    dense: true,
+                    validated: false,
+                    has_ids: false,
+                };
+                let covered = self.merge(&mut flags, &fields);
+                flags.dense = flags.dense && (covered == size);
+                let print = struct_print(size, layout.align(), self.sums(strings, &fields));
+                (NodeKind::Struct(fields), flags, print)
+            }
+            RawKind::Union(tag, variants) => {
+                if (tag.size() > size)
+                    || variants.iter().enumerate().any(|(i, v)| {
+                        (v.value > tag_max(tag)) || variants[..i].iter().any(|w| w.value == v.value)
+                    })
+                {
+                    return Err(Malformed);
+                }
+                distinct_names(variants.iter().map(|v| (v.name, v.aliases)))
+                    .map_err(|_| Malformed)?;
+
+                let mut flags = Flags {
+                    dense: true,
+                    validated: true,
+                    has_ids: false,
+                };
+                let mut sums = Fingerprint {
+                    logical: 0,
+                    physical: 0,
+                };
+                let mut built = Vec::with_capacity(variants.len());
+                for v in variants {
+                    let fields = self.raw_fields(strings, v.fields, tag.size(), size)?;
+                    let covered = self.merge(&mut flags, &fields);
+                    flags.dense = flags.dense && ((tag.size() + covered) == size);
+                    let term = variant_term(v.name, v.value, self.sums(strings, &fields));
+                    sums = add_prints(sums, term);
+                    built.push(NodeVariant {
+                        name: strings.intern(v.name),
+                        aliases: v.aliases.iter().map(|a| strings.intern(a)).collect(),
+                        value: v.value,
+                        fields,
+                    });
+                }
+                let print = union_print(size, layout.align(), tag.size(), sums);
+                (NodeKind::Union(tag, built.into_boxed_slice()), flags, print)
+            }
+        };
+
+        self.insert(Node {
+            layout,
+            kind,
+            flags,
+            fingerprint,
+        })
+        .map_err(|_| Malformed)
+    }
+
+    /// `fields`, each checked to lie within `start..end`.
+    fn raw_fields(
+        &self,
+        strings: &mut Strings,
+        fields: &[RawField<'_>],
+        start: usize,
+        end: usize,
+    ) -> Result<Box<[NodeField]>, Malformed> {
+        distinct_names(fields.iter().map(|f| (f.name, f.aliases))).map_err(|_| Malformed)?;
+        let mut out = Vec::with_capacity(fields.len());
+        for f in fields {
+            let size = self.nodes.get(f.shape).ok_or(Malformed)?.layout.size();
+            let within = (f.offset >= start)
+                && f.offset
+                    .checked_add(size)
+                    .is_some_and(|field_end| field_end <= end);
+            if !within {
+                return Err(Malformed);
+            }
+            out.push(NodeField {
+                name: strings.intern(f.name),
+                aliases: f.aliases.iter().map(|a| strings.intern(a)).collect(),
+                offset: f.offset,
+                shape: f.shape,
+            });
+        }
+        Ok(out.into_boxed_slice())
+    }
+
     /// Checks that `bytes` are one valid value of `id`: the right length,
     /// every `bool` 0 or 1, every `Id` with a non-zero version, every `Str`
     /// UTF-8 followed only by zeros, and every union tag selecting a variant,
@@ -595,7 +759,7 @@ const fn tag_max(tag: Tag) -> u64 {
 }
 
 /// The native-endian unsigned integer of `size` bytes, at most 8, at `at`.
-fn read_uint(bytes: &[u8], at: usize, size: usize) -> u64 {
+pub(crate) fn read_uint(bytes: &[u8], at: usize, size: usize) -> u64 {
     let mut buf = [0u8; 8];
     let src = &bytes[at..(at + size)];
     #[cfg(target_endian = "little")]
@@ -603,6 +767,16 @@ fn read_uint(bytes: &[u8], at: usize, size: usize) -> u64 {
     #[cfg(target_endian = "big")]
     buf[(8 - size)..].copy_from_slice(src);
     u64::from_ne_bytes(buf)
+}
+
+/// Writes `value` as a native-endian unsigned integer of `size` bytes, at
+/// most 8, at the start of `out`. Higher bytes of `value` are dropped.
+pub(crate) fn write_uint(out: &mut [u8], size: usize, value: u64) {
+    let bytes = value.to_ne_bytes();
+    #[cfg(target_endian = "little")]
+    out[..size].copy_from_slice(&bytes[..size]);
+    #[cfg(target_endian = "big")]
+    out[..size].copy_from_slice(&bytes[(8 - size)..]);
 }
 
 /// What a view needs to follow children and resolve names.

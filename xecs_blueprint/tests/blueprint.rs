@@ -1,23 +1,26 @@
 use xecs_blueprint::{
-    Arity, Cycles, DeclKind, Entry, Error, File, Flat, Lit, Member, OnDelete, Path, Template,
-    TypeArg, TypeExpr, expand, parse,
+    Arity, Cycles, DeclKind, Entry, Flat, FlatTemplate, Lit, Member, OnDelete, TypeArg, TypeExpr,
+    expand, expand_template, parse,
 };
 
 fn flat(src: &str) -> Flat {
     let file = parse(src).unwrap_or_else(|e| panic!("{}", e.render(src)));
-    expand_file(&file).unwrap_or_else(|e| panic!("{}", e.render(src)))
+    expand(&file).unwrap_or_else(|e| panic!("{}", e.render(src)))
 }
 
-fn expand_file(file: &File) -> Result<Flat, Error> {
-    let local = |p: &Path| -> Option<&Template> {
-        let name = &p.single()?.name;
-        file.templates.iter().find(|t| t.name.name == *name)
-    };
-    expand(file, &local)
+/// The file's only template, expanded.
+fn template(src: &str) -> FlatTemplate {
+    let file = parse(src).unwrap_or_else(|e| panic!("{}", e.render(src)));
+    expand_template(&file.templates[0]).unwrap_or_else(|e| panic!("{}", e.render(src)))
 }
 
+/// The error of expanding `src`'s entities, then its templates.
 fn error(src: &str) -> String {
-    match parse(src).and_then(|f| expand_file(&f).map(|_| ())) {
+    let expanded = parse(src).and_then(|f| {
+        expand(&f)?;
+        f.templates.iter().try_for_each(|t| expand_template(t).map(drop))
+    });
+    match expanded {
         Ok(()) => panic!("expected an error"),
         Err(e) => e.render(src),
     }
@@ -39,7 +42,7 @@ fn values(entries: &[Entry]) -> Vec<(String, Option<Lit>)> {
         .iter()
         .filter_map(|e| match e {
             Entry::Value { path, value, .. } => Some((path.to_string(), value.clone())),
-            Entry::Edge { .. } => None,
+            Entry::Edge { .. } | Entry::Spread { .. } => None,
         })
         .collect()
 }
@@ -55,7 +58,7 @@ fn edges(entries: &[Entry]) -> Vec<(String, Lit, Option<Lit>)> {
                 payload,
                 ..
             } => Some((rel.to_string(), target.clone(), payload.clone())),
-            Entry::Value { .. } => None,
+            Entry::Value { .. } | Entry::Spread { .. } => None,
         })
         .collect()
 }
@@ -411,7 +414,7 @@ fn scopes_relate_each_entity_inside() {
     ] {
         let (_, entries) = named(&f, name);
         assert_eq!(
-            ed                     ges(entries),
+            edges(entries),
             [("ChildOf".into(), Lit::Entity(parent), None)],
             "{name}"
         );
@@ -455,92 +458,87 @@ fn super_is_the_enclosing_entity() {
 }
 
 #[test]
-fn templates_substitute_with_scoped_names() {
-    let f = flat(
+fn templates_expand_on_their_own() {
+    let t = template(
         r#"
         template enemy($target: Id, $hp: f32 = 100.0) {
             Health: $hp,
             Follows($target),
-            weapon { Damage: $hp / 10, Owner(super) }
+            weapon { Damage: 10.0, Owner(super) }
             Wields(weapon),
         }
-
-        player { }
-        grunt { ..enemy(player), Health: 50.0 }
-        boss { ..enemy(player, 500.0) }
         "#,
     );
+    assert_eq!(t.defaults, [None, Some(Lit::Float(100.0))]);
 
-    let (player, _) = named(&f, "player");
-    let (grunt, g) = named(&f, "grunt");
+    let root = &t.flat.entities[0];
+    assert_eq!(root.name, None);
     assert_eq!(
-        values(g),
+        values(&root.entries),
+        [("Health".into(), Some(Lit::Param(1)))]
+    );
+    assert_eq!(
+        edges(&root.entries),
         [
-            ("Health".into(), Some(Lit::Float(100.0))),
-            ("Health".into(), Some(Lit::Float(50.0))),
+            ("Follows".into(), Lit::Param(0), None),
+            ("Wields".into(), ident("weapon", Some(1)), None),
         ]
     );
-    assert_eq!(
-        edges(g)[0],
-        ("Follows".into(), ident("player", Some(player)), None)
-    );
+    let (weapon, entries) = named(&t.flat, "weapon");
+    assert_eq!(weapon, 1);
+    assert_eq!(edges(entries), [("Owner".into(), Lit::Entity(0), None)]);
+}
 
-    let weapons: Vec<u32> = f
-        .entities
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.name.as_deref() == Some("weapon"))
-        .map(|(i, _)| i as u32)
-        .collect();
-    assert_eq!(weapons.len(), 2);
-    assert_eq!(
-        edges(g)[1],
-        ("Wields".into(), ident("weapon", Some(weapons[0])), None)
+#[test]
+fn spreads_stay_entries() {
+    let f = flat(
+        r#"
+        player { }
+        grunt { ..enemy(player), Health: 50.0 }
+        "#,
     );
-    let weapon = &f.entities[weapons[0] as usize].entries;
-    assert_eq!(values(weapon)[0].1, Some(Lit::Float(10.0)));
-    assert_eq!(edges(weapon), [("Owner".into(), Lit::Entity(grunt), None)]);
-
-    let (_, b) = named(&f, "boss");
-    assert_eq!(values(b)[0].1, Some(Lit::Float(500.0)));
-    assert_eq!(
-        values(&f.entities[weapons[1] as usize].entries)[0].1,
-        Some(Lit::Float(50.0))
-    );
+    let (player, _) = named(&f, "player");
+    let (_, g) = named(&f, "grunt");
+    let Entry::Spread { template, args, .. } = &g[0] else {
+        panic!("expected a spread");
+    };
+    assert_eq!(template.to_string(), "enemy");
+    assert_eq!(args, &[ident("player", Some(player))]);
+    assert_eq!(values(g), [("Health".into(), Some(Lit::Float(50.0)))]);
 }
 
 #[test]
 fn template_names_do_not_see_the_file() {
-    let f = flat(
-        r#"
-        template t() { Target: outside }
-        outside { }
-        e { ..t() }
-        "#,
+    let t = template("template t() { Target: outside }\noutside { }");
+    assert_eq!(
+        values(&t.flat.entities[0].entries)[0].1,
+        Some(ident("outside", None))
     );
-    let (_, e) = named(&f, "e");
-    assert_eq!(values(e)[0].1, Some(ident("outside", None)));
 }
 
 #[test]
 fn template_errors() {
-    assert_eq!(error("e { ..missing() }"), "1:7: no template `missing`");
     assert_eq!(
-        error("template t($a: u8) { }\ne { ..t(1, 2) }"),
-        "2:12: `t` takes 1 arguments"
-    );
-    assert_eq!(
-        error("template t($a: u8) { }\ne { ..t() }"),
-        "2:7: `t` needs `$a`"
-    );
-    assert_eq!(
-        error("template t() { A: $b }\ne { ..t() }"),
+        error("template t() { A: $b }"),
         "1:20: no parameter `$b`"
     );
     assert_eq!(
-        error("template t() { ..t() }\ne { ..t() }"),
-        "1:18: templates spread too deeply"
+        error("template t($a: f32) { A: $a * 2 }"),
+        "1:27: `$a` stands for a whole value; it cannot be computed with"
     );
+    assert_eq!(
+        error("template t($n: u8) { for i in 0..$n { x[i] { } } }"),
+        "1:35: `$n` stands for a whole value; it cannot be computed with"
+    );
+    assert_eq!(
+        error("template t($a: u8, $b: u8 = $a) { }"),
+        "1:30: no parameter `$a`"
+    );
+    assert_eq!(
+        error("template t() { Owner(super) }"),
+        "1:22: `super` is used outside a nested entity"
+    );
+    assert_eq!(error("e { A: $a }"), "1:9: no parameter `$a`");
 }
 
 #[test]
@@ -573,14 +571,17 @@ fn parentheses_are_optional_without_arguments() {
         b { ..frozen(), ..unit() }
         "#,
     );
+    let spreads = |entries: &[Entry]| -> Vec<(String, usize)> {
+        entries
+            .iter()
+            .map(|e| match e {
+                Entry::Spread { template, args, .. } => (template.to_string(), args.len()),
+                _ => panic!("expected a spread"),
+            })
+            .collect()
+    };
     let (_, a) = named(&f, "a");
     let (_, b) = named(&f, "b");
-    assert_eq!(values(a), values(b));
-    assert_eq!(
-        values(a),
-        [
-            ("Frozen".into(), None),
-            ("Health".into(), Some(Lit::Float(10.0))),
-        ]
-    );
+    assert_eq!(spreads(a), spreads(b));
+    assert_eq!(spreads(a), [("frozen".into(), 0), ("unit".into(), 0)]);
 }

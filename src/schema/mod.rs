@@ -14,10 +14,13 @@ pub use shapes::{
     FieldDecl, FieldRef, Fields, ShapeError, ShapeId, ShapeKind, ShapeRef, VariantDecl, VariantRef,
     Variants,
 };
+pub(crate) use shapes::{RawField, RawKind, RawVariant, Shapes, read_uint, write_uint};
+pub(crate) use strings::Strings;
 pub use text::{Str, StrError};
 
 use crate::{
     id::Id,
+    load::TemplateId,
     storage::{
         self, COMPONENT_KEYS, ComponentId, ComponentKey, RELATION_KEYS, RelationId, RelationKey,
         TABLE_KEYS, TableId, TableKey,
@@ -26,8 +29,7 @@ use crate::{
 };
 use names::Names;
 use shape::Tag;
-use shapes::Shapes;
-use strings::{Strings, Sym};
+use strings::Sym;
 
 /// A Rust type standing for a data type: the values it describes, and their
 /// shape. Every `Native` type stands for itself. A type that cannot
@@ -319,6 +321,15 @@ impl Schema {
         }
     }
 
+    /// The template named `name`.
+    #[inline]
+    pub fn find_template(&self, name: &str) -> Option<TemplateId> {
+        match self.find(name)? {
+            Def::Template(t) => Some(t),
+            _ => None,
+        }
+    }
+
     /// The name of the component `c`. A relation's component has the
     /// relation's name.
     #[inline]
@@ -481,6 +492,12 @@ impl Schema {
         let claims: Vec<&str> = iter::once(name).chain(aliases.iter().copied()).collect();
         self.names.check(&self.strings, &claims)?;
         Ok(None)
+    }
+
+    /// Checks that `claims` are distinct names, each free to claim.
+    #[inline]
+    pub(crate) fn check_claims(&self, claims: &[&str]) -> Result<(), NameError> {
+        self.names.check(&self.strings, claims)
     }
 
     /// Claims `name` and `aliases` for `def`. `declared` found them free.

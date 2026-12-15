@@ -559,6 +559,28 @@ impl Storage {
         columns: &[NonNull<u8>],
     ) -> Result<(), RowError> {
         self.writable_set(set)?;
+        // SAFETY: `set` is a writable set of this storage, and `columns` is
+        // as the caller states.
+        unsafe { self.append(set, ids, columns) }?;
+        Ok(())
+    }
+
+    /// Creates one id per slot of `ids`, storing it there, holding the
+    /// values of `columns` as `set`. The rows are appended to one archetype
+    /// in slot order; returns where the first lies. Nothing is created
+    /// unless every id can be allocated.
+    ///
+    /// # Safety
+    /// `set` is a set of this storage holding no relation's edge column, and
+    /// `columns` holds one pointer per component of `set` with a column, in
+    /// field order, each to `ids.len()` consecutive valid values of its
+    /// component.
+    pub(crate) unsafe fn append(
+        &mut self,
+        set: SetId,
+        ids: &mut [Id],
+        columns: &[NonNull<u8>],
+    ) -> Result<IdRecord, IdsExhausted> {
         self.settle();
         let n = u32::try_from(ids.len()).map_err(|_| IdsExhausted)?;
         self.ids.ensure_available(n)?;
@@ -593,7 +615,10 @@ impl Storage {
                 src.copy_to_nonoverlapping(column.row(first), column.layout.size() * ids.len())
             };
         }
-        Ok(())
+        Ok(IdRecord {
+            archetype: t.dst,
+            row: first,
+        })
     }
 
     /// Writes `values` to `id` as `set`, adding the components `id` lacks.

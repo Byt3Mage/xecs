@@ -1,6 +1,5 @@
-//! The text form of xecs schemas and blueprints, shared by `schema!`,
-//! `blueprint!`, and files loaded at runtime: lexing, parsing, and expansion
-//! to a flat list of entities.
+//! The text form of xecs schemas and blueprints: lexing, parsing, and
+//! expansion to flat lists of entities.
 
 mod expand;
 mod lex;
@@ -8,7 +7,7 @@ mod parse;
 
 use std::fmt;
 
-pub use expand::{Entity, Entry, Flat, Lit, expand};
+pub use expand::{Entity, Entry, Flat, FlatTemplate, Lit, expand, expand_template};
 pub use parse::{
     Arity, Attrs, Cycles, Decl, DeclKind, Dir, EntityDef, EntityName, Expr, ExprKind, Field, File,
     For, Ident, Member, OnDelete, Op, Param, Path, RelationProps, Template, TypeArg, TypeExpr,

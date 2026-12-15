@@ -3,6 +3,7 @@ use std::fmt;
 use hashbrown::HashTable;
 
 use crate::{
+    load::TemplateId,
     schema::{
         shapes::ShapeId,
         strings::{Strings, Sym},
@@ -22,6 +23,8 @@ pub enum Def {
     /// A relation, and with it its component.
     Relation(RelationId),
     Table(TableId),
+    /// Records to create together, from text.
+    Template(TemplateId),
 }
 
 /// The built-in types that take arguments.
@@ -42,6 +45,7 @@ impl fmt::Display for Def {
             Def::Component(c) => write!(f, "component {c}"),
             Def::Relation(r) => write!(f, "relation {r}"),
             Def::Table(t) => write!(f, "table {t}"),
+            Def::Template(t) => write!(f, "template {t}"),
         }
     }
 }

@@ -1,18 +1,16 @@
-use std::rc::Rc;
-
 use ahash::AHashMap;
 
 use crate::{
     Error, Span,
     parse::{
-        Dir, EntityDef, EntityName, Expr, ExprKind, File, For, Member, Op, Path, Template, Value,
-        ValueKind,
+        Dir, EntityDef, EntityName, Expr, ExprKind, File, For, Ident, Member, Op, Param, Path,
+        Template, Value, ValueKind,
     },
 };
 
-/// A blueprint expanded to entities: templates substituted, loops unrolled,
-/// expressions evaluated, scopes turned into edges, and entity references
-/// turned into indices. Paths are left as written, for the caller to
+/// A blueprint expanded to entities: loops unrolled, expressions evaluated,
+/// scopes turned into edges, and entity references turned into indices.
+/// Paths are left as written, and spreads as spreads, for the caller to
 /// resolve.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Flat {
@@ -23,8 +21,8 @@ pub struct Flat {
 pub struct Entity {
     /// The name it was declared with, such as `chief` or `goblin[3]`.
     pub name: Option<Box<str>>,
-    /// In the order written. A later entry for the same component, table,
-    /// or edge target overrides an earlier one.
+    /// In the order written. A later entry for the same component or table
+    /// overrides an earlier one.
     pub entries: Vec<Entry>,
 }
 
@@ -41,6 +39,13 @@ pub enum Entry {
         rel: Path,
         target: Lit,
         payload: Option<Lit>,
+        span: Span,
+    },
+    /// `..template(args)`: the template's entries, merged into the entity
+    /// here, and its other entities, created with it.
+    Spread {
+        template: Path,
+        args: Vec<Lit>,
         span: Span,
     },
 }
@@ -63,75 +68,106 @@ pub enum Lit {
     Struct(Vec<(Box<str>, Lit)>),
     Array(Vec<Lit>),
     Variant(Box<str>, Vec<(Box<str>, Lit)>),
+    /// A template's parameter, by position, standing for a whole value.
+    Param(u32),
 }
 
-/// How deeply templates may spread into one another.
-const MAX_DEPTH: u32 = 64;
+/// A template expanded on its own. Entity 0 is its root: the entity it is
+/// spread into, whose entries it adds to. The others are created with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatTemplate {
+    pub flat: Flat,
+    /// The default of each parameter, in order, if it has one.
+    pub defaults: Vec<Option<Lit>>,
+}
 
-/// Expands `file`. `templates` finds a template by the path a spread names.
-pub fn expand<'a>(
-    file: &'a File,
-    templates: &dyn Fn(&Path) -> Option<&'a Template>,
-) -> Result<Flat, Error> {
-    let mut x = Expander {
-        templates,
-        fill: false,
-        entities: Vec::new(),
-        scopes: Vec::new(),
-        next_entity: 0,
-        next_scope: 0,
-        depth: 0,
-    };
-    x.run(file)?;
-    x.fill = true;
-    x.next_entity = 0;
-    x.next_scope = 0;
-    x.run(file)?;
+/// Expands the entities of `file`. Its templates are left to
+/// [`expand_template`].
+pub fn expand(file: &File) -> Result<Flat, Error> {
+    let mut x = Expander::new(&[]);
+    for fill in [false, true] {
+        x.start(fill);
+        x.group(&file.members, &mut Vec::new(), None, &mut Vec::new())?;
+    }
     Ok(Flat {
         entities: x.entities,
     })
 }
 
-/// What names mean where a member is expanded.
-struct Env<'a> {
-    /// The scope entity names are declared in and looked up in: the file's,
-    /// or one per spread of a template.
-    scope: u32,
-    /// Loop variables, innermost last.
-    vars: Vec<(&'a str, i128)>,
-    params: Rc<Vec<(&'a str, Lit)>>,
+/// Expands `t` on its own: its parameters stay [`Lit::Param`]s, and its
+/// entity names see only its own entities.
+pub fn expand_template(t: &Template) -> Result<FlatTemplate, Error> {
+    let mut x = Expander::new(&t.params);
+    for fill in [false, true] {
+        x.start(fill);
+        let root = x.declare(None)?;
+        x.body(&t.body, &mut Vec::new(), root, None)?;
+    }
+
+    // A default is a plain value: it refers to no other parameter.
+    x.params = &[];
+    let defaults = t
+        .params
+        .iter()
+        .map(|p| x.opt_value(p.default.as_ref(), &Vec::new(), None))
+        .collect::<Result<_, _>>()?;
+    Ok(FlatTemplate {
+        flat: Flat {
+            entities: x.entities,
+        },
+        defaults,
+    })
 }
 
-/// Walks a file twice in the same order: first declaring every entity and
-/// its name, then filling in entries, so that references may point forward.
-struct Expander<'a, 't> {
-    templates: &'t dyn Fn(&Path) -> Option<&'a Template>,
+/// Loop variables, innermost last.
+type Vars<'a> = Vec<(&'a str, i128)>;
+
+/// Walks a file or template twice in the same order: first declaring every
+/// entity and its name, then filling in entries, so that references may
+/// point forward.
+struct Expander<'a> {
+    /// The parameters names may refer to.
+    params: &'a [Param],
     /// Whether this is the second walk.
     fill: bool,
     entities: Vec<Entity>,
-    /// Entity names by scope.
-    scopes: Vec<AHashMap<Box<str>, u32>>,
+    names: AHashMap<Box<str>, u32>,
     next_entity: u32,
-    next_scope: u32,
-    depth: u32,
 }
 
-impl<'a> Expander<'a, '_> {
-    fn run(&mut self, file: &'a File) -> Result<(), Error> {
-        let mut env = Env {
-            scope: self.new_scope(),
-            vars: Vec::new(),
-            params: Rc::default(),
-        };
-        self.group(&file.members, &mut env, None, &mut Vec::new())
+impl<'a> Expander<'a> {
+    fn new(params: &'a [Param]) -> Self {
+        Self {
+            params,
+            fill: false,
+            entities: Vec::new(),
+            names: AHashMap::new(),
+            next_entity: 0,
+        }
     }
 
-    fn new_scope(&mut self) -> u32 {
+    /// Starts a walk: the declaring one, or the filling one.
+    fn start(&mut self, fill: bool) {
+        self.fill = fill;
+        self.next_entity = 0;
+    }
+
+    /// The next entity, declared under `name` on the first walk.
+    fn declare(&mut self, name: Option<(Box<str>, Span)>) -> Result<u32, Error> {
+        let index = self.next_entity;
+        self.next_entity += 1;
         if !self.fill {
-            self.scopes.push(AHashMap::new());
+            if let Some((name, span)) = &name
+                && self.names.insert(name.clone(), index).is_some()
+            {
+                return Err(Error::new(*span, format!("`{name}` is declared twice")));
+            }
+            self.entities.push(Entity {
+                name: name.map(|(name, _)| name),
+                entries: Vec::new(),
+            });
         }
-        self.next_scope += 1;
-        self.next_scope - 1
+        Ok(index)
     }
 
     /// Entities and loops of entities, each with `parent` as its enclosing
@@ -139,18 +175,18 @@ impl<'a> Expander<'a, '_> {
     fn group(
         &mut self,
         members: &'a [Member],
-        env: &mut Env<'a>,
+        vars: &mut Vars<'a>,
         parent: Option<u32>,
         out: &mut Vec<u32>,
     ) -> Result<(), Error> {
         for member in members {
             match member {
-                Member::Entity(e) => out.push(self.entity(e, env, parent)?),
+                Member::Entity(e) => out.push(self.entity(e, vars, parent)?),
                 Member::For(f) => {
-                    for i in self.range(f, env)? {
-                        env.vars.push((&*f.var.name, i));
-                        self.group(&f.body, env, parent, out)?;
-                        env.vars.pop();
+                    for i in self.range(f, vars)? {
+                        vars.push((&*f.var.name, i));
+                        self.group(&f.body, vars, parent, out)?;
+                        vars.pop();
                     }
                 }
                 _ => unreachable!("a group holds only entities and loops"),
@@ -162,36 +198,23 @@ impl<'a> Expander<'a, '_> {
     fn entity(
         &mut self,
         e: &'a EntityDef,
-        env: &mut Env<'a>,
+        vars: &mut Vars<'a>,
         parent: Option<u32>,
     ) -> Result<u32, Error> {
-        let index = self.next_entity;
-        self.next_entity += 1;
-        if !self.fill {
-            let name = match &e.name {
-                Some(n) => Some(self.name(n, env)?),
-                None => None,
-            };
-            if let Some(name) = &name {
-                let names = &mut self.scopes[env.scope as usize];
-                if names.insert(name.clone(), index).is_some() {
-                    return Err(Error::new(e.span, format!("`{name}` is declared twice")));
-                }
-            }
-            self.entities.push(Entity {
-                name,
-                entries: Vec::new(),
-            });
-        }
-        self.body(&e.body, env, index, parent)?;
+        let name = match (&e.name, self.fill) {
+            (Some(n), false) => Some((self.name(n, vars)?, e.span)),
+            _ => None,
+        };
+        let index = self.declare(name)?;
+        self.body(&e.body, vars, index, parent)?;
         Ok(index)
     }
 
     /// The key of a declared name: `goblin`, or `goblin[3]` with its index
     /// evaluated.
-    fn name(&self, n: &EntityName, env: &Env<'a>) -> Result<Box<str>, Error> {
+    fn name(&self, n: &EntityName, vars: &Vars<'a>) -> Result<Box<str>, Error> {
         Ok(match &n.index {
-            Some(index) => format!("{}[{}]", n.ident.name, self.int(index, env)?).into(),
+            Some(index) => format!("{}[{}]", n.ident.name, self.int(index, vars)?).into(),
             None => n.ident.name.clone(),
         })
     }
@@ -200,7 +223,7 @@ impl<'a> Expander<'a, '_> {
     fn body(
         &mut self,
         members: &'a [Member],
-        env: &mut Env<'a>,
+        vars: &mut Vars<'a>,
         entity: u32,
         parent: Option<u32>,
     ) -> Result<(), Error> {
@@ -211,7 +234,7 @@ impl<'a> Expander<'a, '_> {
                         let span = value
                             .as_ref()
                             .map_or(path.span(), |v| path.span().to(v.span));
-                        let value = self.opt_value(value.as_ref(), env, parent)?;
+                        let value = self.opt_value(value.as_ref(), vars, parent)?;
                         self.push(
                             entity,
                             Entry::Value {
@@ -231,8 +254,8 @@ impl<'a> Expander<'a, '_> {
                         let span = rel
                             .span()
                             .to(payload.as_ref().map_or(target.span, |p| p.span));
-                        let target = self.value(target, env, parent)?;
-                        let payload = self.opt_value(payload.as_ref(), env, parent)?;
+                        let target = self.value(target, vars, parent)?;
+                        let payload = self.opt_value(payload.as_ref(), vars, parent)?;
                         self.push(
                             entity,
                             Entry::Edge {
@@ -251,11 +274,11 @@ impl<'a> Expander<'a, '_> {
                     body,
                 } => {
                     let payload = match self.fill {
-                        true => self.opt_value(payload.as_ref(), env, parent)?,
+                        true => self.opt_value(payload.as_ref(), vars, parent)?,
                         false => None,
                     };
                     let mut inner = Vec::new();
-                    self.group(body, env, Some(entity), &mut inner)?;
+                    self.group(body, vars, Some(entity), &mut inner)?;
                     if self.fill {
                         for e in inner {
                             let (from, to) = match dir {
@@ -275,16 +298,32 @@ impl<'a> Expander<'a, '_> {
                     }
                 }
                 Member::Spread { template, args } => {
-                    self.spread(template, args, env, entity, parent)?;
+                    if self.fill {
+                        let span = args
+                            .last()
+                            .map_or(template.span(), |a| template.span().to(a.span));
+                        let args = args
+                            .iter()
+                            .map(|a| self.value(a, vars, parent))
+                            .collect::<Result<_, _>>()?;
+                        self.push(
+                            entity,
+                            Entry::Spread {
+                                template: template.clone(),
+                                args,
+                                span,
+                            },
+                        );
+                    }
                 }
                 Member::Entity(e) => {
-                    self.entity(e, env, Some(entity))?;
+                    self.entity(e, vars, Some(entity))?;
                 }
                 Member::For(f) => {
-                    for i in self.range(f, env)? {
-                        env.vars.push((&*f.var.name, i));
-                        self.body(&f.body, env, entity, parent)?;
-                        env.vars.pop();
+                    for i in self.range(f, vars)? {
+                        vars.push((&*f.var.name, i));
+                        self.body(&f.body, vars, entity, parent)?;
+                        vars.pop();
                     }
                 }
             }
@@ -296,85 +335,36 @@ impl<'a> Expander<'a, '_> {
         self.entities[entity as usize].entries.push(entry);
     }
 
-    /// Spreads the template at `path` into `entity`'s body, in a scope of
-    /// its own.
-    fn spread(
-        &mut self,
-        path: &Path,
-        args: &'a [Value],
-        env: &mut Env<'a>,
-        entity: u32,
-        parent: Option<u32>,
-    ) -> Result<(), Error> {
-        let Some(t) = (self.templates)(path) else {
-            return Err(Error::new(path.span(), format!("no template `{path}`")));
-        };
-        if args.len() > t.params.len() {
-            return Err(Error::new(
-                args[t.params.len()].span,
-                format!("`{path}` takes {} arguments", t.params.len()),
-            ));
-        }
-        if self.depth == MAX_DEPTH {
-            return Err(Error::new(path.span(), "templates spread too deeply"));
-        }
-
-        let mut inner = Env {
-            scope: self.new_scope(),
-            vars: Vec::new(),
-            params: Rc::default(),
-        };
-        let mut params = Vec::with_capacity(t.params.len());
-        for (i, p) in t.params.iter().enumerate() {
-            let value = match (args.get(i), &p.default) {
-                (Some(arg), _) => self.value(arg, env, parent)?,
-                (None, Some(default)) => {
-                    inner.params = Rc::new(params.clone());
-                    self.value(default, &inner, parent)?
-                }
-                (None, None) => {
-                    return Err(Error::new(
-                        path.span(),
-                        format!("`{path}` needs `${}`", p.name.name),
-                    ));
-                }
-            };
-            params.push((&*p.name.name, value));
-        }
-        inner.params = Rc::new(params);
-
-        self.depth += 1;
-        let result = self.body(&t.body, &mut inner, entity, parent);
-        self.depth -= 1;
-        result
-    }
-
-    fn range(&self, f: &For, env: &Env<'a>) -> Result<std::ops::Range<i128>, Error> {
-        Ok(self.int(&f.start, env)?..self.int(&f.end, env)?)
+    fn range(&self, f: &For, vars: &Vars<'a>) -> Result<std::ops::Range<i128>, Error> {
+        Ok(self.int(&f.start, vars)?..self.int(&f.end, vars)?)
     }
 
     fn opt_value(
         &self,
         v: Option<&Value>,
-        env: &Env<'a>,
+        vars: &Vars<'a>,
         parent: Option<u32>,
     ) -> Result<Option<Lit>, Error> {
-        v.map(|v| self.value(v, env, parent)).transpose()
+        v.map(|v| self.value(v, vars, parent)).transpose()
     }
 
-    fn value(&self, v: &Value, env: &Env<'a>, parent: Option<u32>) -> Result<Lit, Error> {
+    fn value(&self, v: &Value, vars: &Vars<'a>, parent: Option<u32>) -> Result<Lit, Error> {
         Ok(match &v.kind {
-            ValueKind::Expr(e) => self.expr(e, env)?,
+            ValueKind::Expr(Expr {
+                kind: ExprKind::Param(name),
+                ..
+            }) => Lit::Param(self.param(name)?),
+            ValueKind::Expr(e) => self.expr(e, vars)?,
             ValueKind::Str(s) => Lit::Str(s.clone()),
-            ValueKind::Struct(fields) => Lit::Struct(self.fields(fields, env, parent)?),
+            ValueKind::Struct(fields) => Lit::Struct(self.fields(fields, vars, parent)?),
             ValueKind::Array(items) => Lit::Array(
                 items
                     .iter()
-                    .map(|i| self.value(i, env, parent))
+                    .map(|i| self.value(i, vars, parent))
                     .collect::<Result<_, _>>()?,
             ),
             ValueKind::Variant(name, fields) => {
-                Lit::Variant(name.name.clone(), self.fields(fields, env, parent)?)
+                Lit::Variant(name.name.clone(), self.fields(fields, vars, parent)?)
             }
             ValueKind::Super => match parent {
                 Some(p) => Lit::Entity(p),
@@ -390,8 +380,8 @@ impl<'a> Expander<'a, '_> {
 
     fn fields(
         &self,
-        fields: &[(crate::Ident, Value)],
-        env: &Env<'a>,
+        fields: &[(Ident, Value)],
+        vars: &Vars<'a>,
         parent: Option<u32>,
     ) -> Result<Vec<(Box<str>, Lit)>, Error> {
         let mut out: Vec<(Box<str>, Lit)> = Vec::with_capacity(fields.len());
@@ -402,32 +392,45 @@ impl<'a> Expander<'a, '_> {
                     format!("`{}` is given twice", name.name),
                 ));
             }
-            out.push((name.name.clone(), self.value(value, env, parent)?));
+            out.push((name.name.clone(), self.value(value, vars, parent)?));
         }
         Ok(out)
     }
 
-    fn int(&self, e: &Expr, env: &Env<'a>) -> Result<i128, Error> {
-        match self.expr(e, env)? {
+    /// The position of the parameter `name`.
+    fn param(&self, name: &Ident) -> Result<u32, Error> {
+        match self.params.iter().position(|p| p.name.name == name.name) {
+            Some(i) => Ok(i as u32),
+            None => Err(Error::new(
+                name.span,
+                format!("no parameter `${}`", name.name),
+            )),
+        }
+    }
+
+    fn int(&self, e: &Expr, vars: &Vars<'a>) -> Result<i128, Error> {
+        match self.expr(e, vars)? {
             Lit::Int(n) => Ok(n),
             _ => Err(Error::new(e.span, "expected an integer")),
         }
     }
 
-    /// The entity named `name` in the current scope. Names are only known
-    /// once every entity is declared, so the first walk, which writes no
-    /// entries, gets a placeholder.
-    fn entity_ref(&self, name: &str, env: &Env<'a>, span: Span) -> Result<Lit, Error> {
+    /// The entity named `name`. Names are only known once every entity is
+    /// declared, so the first walk, which writes no entries, gets a
+    /// placeholder.
+    fn entity_ref(&self, name: &str, span: Span) -> Result<Lit, Error> {
         if !self.fill {
             return Ok(Lit::Entity(u32::MAX));
         }
-        match self.scopes[env.scope as usize].get(name) {
+        match self.names.get(name) {
             Some(&e) => Ok(Lit::Entity(e)),
             None => Err(Error::new(span, format!("no entity `{name}`"))),
         }
     }
 
-    fn expr(&self, e: &Expr, env: &Env<'a>) -> Result<Lit, Error> {
+    /// A value computed from `e`, which holds no parameter: a parameter
+    /// stands only for a whole value.
+    fn expr(&self, e: &Expr, vars: &Vars<'a>) -> Result<Lit, Error> {
         Ok(match &e.kind {
             ExprKind::Int(n) => match i128::try_from(*n) {
                 Ok(n) => Lit::Int(n),
@@ -435,27 +438,28 @@ impl<'a> Expander<'a, '_> {
             },
             ExprKind::Float(f) => Lit::Float(*f),
             ExprKind::Bool(b) => Lit::Bool(*b),
-            ExprKind::Param(name) => match env.params.iter().find(|(n, _)| **n == *name.name) {
-                Some((_, value)) => value.clone(),
-                None => {
-                    return Err(Error::new(
-                        name.span,
-                        format!("no parameter `${}`", name.name),
-                    ));
-                }
-            },
-            ExprKind::Ident(name) => match env.vars.iter().rev().find(|(n, _)| **n == *name.name) {
+            ExprKind::Param(name) => {
+                self.param(name)?;
+                return Err(Error::new(
+                    name.span,
+                    format!(
+                        "`${}` stands for a whole value; it cannot be computed with",
+                        name.name
+                    ),
+                ));
+            }
+            ExprKind::Ident(name) => match vars.iter().rev().find(|(n, _)| **n == *name.name) {
                 Some(&(_, i)) => Lit::Int(i),
                 None => Lit::Ident {
                     name: name.name.clone(),
-                    entity: self.scopes[env.scope as usize].get(&name.name).copied(),
+                    entity: self.names.get(&name.name).copied(),
                 },
             },
             ExprKind::Index(name, index) => {
-                let key = format!("{}[{}]", name.name, self.int(index, env)?);
-                self.entity_ref(&key, env, e.span)?
+                let key = format!("{}[{}]", name.name, self.int(index, vars)?);
+                self.entity_ref(&key, e.span)?
             }
-            ExprKind::Neg(inner) => match self.expr(inner, env)? {
+            ExprKind::Neg(inner) => match self.expr(inner, vars)? {
                 Lit::Int(n) => match n.checked_neg() {
                     Some(n) => Lit::Int(n),
                     None => return Err(Error::new(e.span, "integer overflow")),
@@ -464,7 +468,7 @@ impl<'a> Expander<'a, '_> {
                 _ => return Err(Error::new(e.span, "only numbers can be negated")),
             },
             ExprKind::Bin(op, lhs, rhs) => {
-                let (l, r) = (self.expr(lhs, env)?, self.expr(rhs, env)?);
+                let (l, r) = (self.expr(lhs, vars)?, self.expr(rhs, vars)?);
                 arith(*op, l, r).map_err(|message| Error::new(e.span, message))?
             }
         })
@@ -476,7 +480,7 @@ impl<'a> Expander<'a, '_> {
 fn arith(op: Op, l: Lit, r: Lit) -> Result<Lit, &'static str> {
     if let (Lit::Int(a), Lit::Int(b)) = (&l, &r) {
         let (a, b) = (*a, *b);
-        if b == 0 && matches!(op, Op::Div | Op::Rem) {
+        if (b == 0) && matches!(op, Op::Div | Op::Rem) {
             return Err("division by zero");
         }
         let n = match op {

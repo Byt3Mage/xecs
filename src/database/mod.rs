@@ -7,6 +7,7 @@ use crate::{
         Id,
         allocator::{IdsExhausted, NotAlive},
     },
+    load::{Template, TemplateId},
     query::{
         GetError, Query,
         data::{QueryData, ReadOnlyData},
@@ -18,6 +19,7 @@ use crate::{
         RelateError, Relation, RelationDef, RelationDesc, RelationId, RowStorage, SetDef, Storage,
         TableDef, TableId, TableRow, ValuesOf,
     },
+    utils::IdVec,
 };
 
 /// A declaration failed. Nothing was declared.
@@ -41,8 +43,9 @@ pub enum DeclareError {
 /// values given as bytes are checked against the schema's shapes; values
 /// are read back leaf by leaf, so padding never reaches the caller.
 pub struct Database {
-    storage: Storage,
-    schema: Schema,
+    pub(crate) storage: Storage,
+    pub(crate) schema: Schema,
+    pub(crate) templates: IdVec<TemplateId, Template>,
     /// Components being removed, sorted.
     removing: Vec<ComponentId>,
 }
@@ -76,6 +79,7 @@ impl Database {
         Self {
             storage: Storage::new(),
             schema: Schema::new(),
+            templates: IdVec::default(),
             removing: Vec::new(),
         }
     }
@@ -103,14 +107,19 @@ impl Database {
     /// Names `shape` `name`. Declaring a name again with the same shape does
     /// nothing.
     pub fn declare_type(&mut self, name: &str, shape: ShapeId) -> Result<(), DeclareError> {
+        if !self.check_type(name, shape)? {
+            self.schema.claim(name, &[], Def::Type(shape));
+        }
+        Ok(())
+    }
+
+    /// Whether `name` already names `shape`. Fails if `name` cannot name it.
+    pub(crate) fn check_type(&self, name: &str, shape: ShapeId) -> Result<bool, DeclareError> {
         self.schema.layout(shape)?;
         match self.schema.declared(name, &[])? {
-            Some(Def::Type(s)) if s == shape => Ok(()),
+            Some(Def::Type(s)) if s == shape => Ok(true),
             Some(by) => Err(taken(name, by)),
-            None => {
-                self.schema.claim(name, &[], Def::Type(shape));
-                Ok(())
-            }
+            None => Ok(false),
         }
     }
 
@@ -124,23 +133,48 @@ impl Database {
         shape: ShapeId,
         default: Option<&[u8]>,
     ) -> Result<ComponentId, DeclareError> {
-        let layout = self.schema.layout(shape)?;
+        self.schema.layout(shape)?;
         let default = self.canonical(shape, default)?;
+        match self.check_component(name, aliases, shape, default.as_deref())? {
+            Some(c) => Ok(c),
+            None => self.add_component(name, aliases, shape, default.as_deref()),
+        }
+    }
+
+    /// The component declared exactly as given, or `None` if its names are
+    /// free. `shape` is one of the schema's, and `default` is canonical.
+    pub(crate) fn check_component(
+        &self,
+        name: &str,
+        aliases: &[&str],
+        shape: ShapeId,
+        default: Option<&[u8]>,
+    ) -> Result<Option<ComponentId>, DeclareError> {
         match self.schema.declared(name, aliases)? {
             Some(Def::Component(c))
                 if (self.schema.component_shape(c) == Some(shape))
-                    && (self.schema.component_default(c) == default.as_deref()) =>
+                    && (self.schema.component_default(c) == default) =>
             {
-                return Ok(c);
+                Ok(Some(c))
             }
-            Some(by) => return Err(taken(name, by)),
-            None => {}
+            Some(by) => Err(taken(name, by)),
+            None => Ok(None),
         }
+    }
 
+    /// Registers the component `name`, whose names `check_component` found
+    /// free.
+    pub(crate) fn add_component(
+        &mut self,
+        name: &str,
+        aliases: &[&str],
+        shape: ShapeId,
+        default: Option<&[u8]>,
+    ) -> Result<ComponentId, DeclareError> {
+        let layout = self.schema.layout(shape)?;
         let c = self.storage.register_component(ComponentDef::new(layout))?;
         self.schema.claim(name, aliases, Def::Component(c));
-        self.schema
-            .set_component(c, name, shape, default.as_deref());
+        self.schema.set_component(c, name, shape, default);
         Ok(c)
     }
 
@@ -156,26 +190,56 @@ impl Database {
         payload: ShapeId,
         default: Option<&[u8]>,
     ) -> Result<RelationId, DeclareError> {
+        self.schema.layout(payload)?;
+        let default = self.canonical(payload, default)?;
+        match self.check_relation(name, aliases, desc, payload, default.as_deref())? {
+            Some(r) => Ok(r),
+            None => self.add_relation(name, aliases, desc, payload, default.as_deref()),
+        }
+    }
+
+    /// The relation declared exactly as given, or `None` if its names are
+    /// free and it can be registered. `payload` is one of the schema's, and
+    /// `default` is canonical.
+    pub(crate) fn check_relation(
+        &self,
+        name: &str,
+        aliases: &[&str],
+        desc: RelationDesc,
+        payload: ShapeId,
+        default: Option<&[u8]>,
+    ) -> Result<Option<RelationId>, DeclareError> {
         let def = RelationDef {
             desc,
             payload: self.schema.layout(payload)?,
         };
-        let default = self.canonical(payload, default)?;
         match self.schema.declared(name, aliases)? {
             Some(Def::Relation(r))
                 if (self.storage.relation_def(r) == Some(def))
                     && (self.schema.relation_payload(r) == Some(payload))
-                    && (self.schema.relation_default(r) == default.as_deref()) =>
+                    && (self.schema.relation_default(r) == default) =>
             {
-                return Ok(r);
+                Ok(Some(r))
             }
-            Some(by) => return Err(taken(name, by)),
-            None => {}
+            Some(by) => Err(taken(name, by)),
+            None if !def.is_valid() => Err(RegisterError::EdgeTooLarge.into()),
+            None => Ok(None),
         }
-        if !def.is_valid() {
-            return Err(RegisterError::EdgeTooLarge.into());
-        }
+    }
 
+    /// Registers the relation `name`, which `check_relation` found free.
+    pub(crate) fn add_relation(
+        &mut self,
+        name: &str,
+        aliases: &[&str],
+        desc: RelationDesc,
+        payload: ShapeId,
+        default: Option<&[u8]>,
+    ) -> Result<RelationId, DeclareError> {
+        let def = RelationDef {
+            desc,
+            payload: self.schema.layout(payload)?,
+        };
         let edge = self.schema.edge_shape(payload)?;
         let component = match desc.targets {
             Arity::One => edge,
@@ -193,8 +257,7 @@ impl Database {
             .relation_component(r)
             .expect("a registered relation has a component");
         self.schema.claim(name, aliases, Def::Relation(r));
-        self.schema
-            .set_relation(r, name, payload, edge, default.as_deref());
+        self.schema.set_relation(r, name, payload, edge, default);
         self.schema.set_component(c, name, component, None);
         Ok(r)
     }
@@ -211,6 +274,16 @@ impl Database {
         storage: RowStorage,
         default: Option<&[u8]>,
     ) -> Result<TableId, DeclareError> {
+        self.schema.layout(row)?;
+        let default = self.canonical(row, default)?;
+        match self.check_table(name, aliases, row, storage, default.as_deref())? {
+            Some(t) => Ok(t),
+            None => self.add_table(name, aliases, row, storage, default.as_deref()),
+        }
+    }
+
+    /// The fields of `row`, as storage lays them out, if it is a structure.
+    fn table_fields(&self, row: ShapeId) -> Result<Vec<FieldDef>, DeclareError> {
         let shape = self
             .schema
             .shape(row)
@@ -218,32 +291,63 @@ impl Database {
         let ShapeKind::Struct(fields) = shape.kind() else {
             return Err(DeclareError::RowNotStruct(row));
         };
-        let fields: Vec<FieldDef> = fields
+        Ok(fields
             .iter()
             .map(|f| FieldDef::new(f.offset(), f.shape().layout()))
-            .collect();
+            .collect())
+    }
+
+    /// The table declared exactly as given, or `None` if its names are free
+    /// and it can be registered. `row` is one of the schema's, and `default`
+    /// is canonical.
+    pub(crate) fn check_table(
+        &self,
+        name: &str,
+        aliases: &[&str],
+        row: ShapeId,
+        storage: RowStorage,
+        default: Option<&[u8]>,
+    ) -> Result<Option<TableId>, DeclareError> {
+        let fields = self.table_fields(row)?;
         let def = TableDef {
-            row: shape.layout(),
+            row: self.schema.layout(row)?,
             fields: &fields,
             storage,
         };
-        let default = self.canonical(row, default)?;
-
         match self.schema.declared(name, aliases)? {
             Some(Def::Table(t))
                 if (self.schema.table_row(t) == Some(row))
                     && (self.storage.table_def(t).map(|d| d.storage) == Some(storage))
-                    && (self.schema.table_default(t) == default.as_deref()) =>
+                    && (self.schema.table_default(t) == default) =>
             {
-                return Ok(t);
+                Ok(Some(t))
             }
-            Some(by) => return Err(taken(name, by)),
-            None => {}
+            Some(by) => Err(taken(name, by)),
+            None => {
+                def.check().map_err(RegisterError::from)?;
+                Ok(None)
+            }
         }
+    }
 
+    /// Registers the table `name`, which `check_table` found free.
+    pub(crate) fn add_table(
+        &mut self,
+        name: &str,
+        aliases: &[&str],
+        row: ShapeId,
+        storage: RowStorage,
+        default: Option<&[u8]>,
+    ) -> Result<TableId, DeclareError> {
+        let fields = self.table_fields(row)?;
+        let def = TableDef {
+            row: self.schema.layout(row)?,
+            fields: &fields,
+            storage,
+        };
         let t = self.storage.register_table(def)?;
         self.schema.claim(name, aliases, Def::Table(t));
-        self.schema.set_table(t, name, row, default.as_deref());
+        self.schema.set_table(t, name, row, default);
         Ok(t)
     }
 
