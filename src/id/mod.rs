@@ -68,3 +68,74 @@ impl core::fmt::Debug for Id {
         core::fmt::Display::fmt(&self, f)
     }
 }
+
+const PAGE_BITS: u32 = 10;
+const PAGE_SIZE: usize = 1 << PAGE_BITS;
+const PAGE_MASK: u32 = (PAGE_SIZE as u32) - 1;
+
+/// The value of the id at a slot's index, and that id's version. Versions
+/// are never 0, so a slot with version 0 is empty.
+#[derive(Clone, Copy)]
+struct Slot<V> {
+    version: u32,
+    value: V,
+}
+
+/// Values keyed by id. Pages of `PAGE_LEN` slots, one per id index, are
+/// allocated on first use. A slot holds the version of the id whose value it
+/// stores, so a lookup reads no other memory.
+pub(crate) struct IdMap<V> {
+    pages: Vec<Option<Box<[Slot<V>; PAGE_SIZE]>>>,
+}
+
+impl<V> Default for IdMap<V> {
+    fn default() -> Self {
+        Self { pages: Vec::new() }
+    }
+}
+
+impl<V: Copy + Default> IdMap<V> {
+    /// The slot of `id`'s index, if its page exists.
+    #[inline(always)]
+    fn slot(&self, index: u32) -> Option<&Slot<V>> {
+        let page = self.pages.get((index >> PAGE_BITS) as usize)?.as_deref()?;
+        Some(&page[(index & PAGE_MASK) as usize])
+    }
+
+    /// The value stored for `id`.
+    #[inline(always)]
+    pub(crate) fn get(&self, id: Id) -> Option<V> {
+        self.slot(id.index)
+            .filter(|s| s.version == id.version.get())
+            .map(|s| s.value)
+    }
+
+    /// Stores `value` for `id`, replacing any value stored for its index.
+    pub(crate) fn insert(&mut self, id: Id, value: V) {
+        let page = (id.index >> PAGE_BITS) as usize;
+
+        if self.pages.len() <= page {
+            self.pages.resize_with(page + 1, || None);
+        }
+
+        let page = self.pages[page].get_or_insert_with(|| {
+            Box::new(
+                [Slot {
+                    version: 0,
+                    value: V::default(),
+                }; PAGE_SIZE],
+            )
+        });
+        page[(id.index & PAGE_MASK) as usize] = Slot {
+            version: id.version.get(),
+            value,
+        };
+    }
+
+    /// Removes the value stored for `index`, if any.
+    pub(crate) fn remove(&mut self, index: u32) {
+        if let Some(Some(page)) = self.pages.get_mut((index >> PAGE_BITS) as usize) {
+            page[(index & PAGE_MASK) as usize].version = 0;
+        }
+    }
+}

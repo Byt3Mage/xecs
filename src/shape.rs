@@ -42,6 +42,7 @@ pub enum Kind {
     F32,
     F64,
     Bool,
+    Str(usize),
     Array(&'static Shape, usize),
     Struct(&'static [Field]),
     Union(Tag, &'static [Variant]),
@@ -132,6 +133,25 @@ impl Shape {
                 dense: true,
                 validated,
                 has_ids,
+            },
+            fingerprint: Fingerprint {
+                logical: code,
+                physical: code,
+            },
+        }
+    }
+
+    /// UTF-8 text of at most `cap` bytes, stored in `cap` bytes: the text,
+    /// then zeros to the end. The text holds no NUL.
+    pub const fn str(cap: usize) -> Self {
+        let code = Fnv::new().u8(STR).usize(cap).finish();
+        Self {
+            layout: value_layout(cap, 1),
+            kind: Kind::Str(cap),
+            flags: Flags {
+                dense: true,
+                validated: true,
+                has_ids: false,
             },
             fingerprint: Fingerprint {
                 logical: code,
@@ -353,11 +373,47 @@ impl Shape {
     pub const fn has_ids(&self) -> bool {
         self.flags.has_ids
     }
+    /// Copies the value at `src` to `dst`, writing only the bytes its leaves
+    /// cover. Bytes of `dst` outside every leaf are left as they are.
+    ///
+    /// # Safety
+    /// `src` points to a valid value of this shape, and `dst` is writable for
+    /// one.
+    pub(crate) unsafe fn copy_value(&self, src: *const u8, dst: *mut u8) {
+        if self.is_dense() {
+            // SAFETY: every byte belongs to a leaf.
+            unsafe { src.copy_to_nonoverlapping(dst, self.size()) };
+            return;
+        }
+
+        // SAFETY: each part copied lies within the value.
+        unsafe {
+            match &self.kind {
+                Kind::Array(elem, len) => {
+                    for i in 0..*len {
+                        let at = i * elem.size();
+                        elem.copy_value(src.add(at), dst.add(at));
+                    }
+                }
+                Kind::Struct(fields) => copy_fields(fields, src, dst),
+                Kind::Union(tag, variants) => {
+                    let tag_bytes = std::slice::from_raw_parts(src, tag.size());
+                    let value = read_uint(tag_bytes, 0, tag.size());
+                    src.copy_to_nonoverlapping(dst, tag.size());
+                    if let Some(v) = variants.iter().find(|v| v.value == value) {
+                        copy_fields(v.fields, src, dst);
+                    }
+                }
+                _ => src.copy_to_nonoverlapping(dst, self.size()),
+            }
+        }
+    }
 
     /// Checks that `bytes`, one value of this shape, form a valid value:
-    /// `bytes` has a length that is the same as the shape size. every
-    /// `Bool` is 0 or 1, every `Id` has a non-zero version, and every
-    /// union tag selects a variant, whose fields are checked in turn.
+    /// `bytes` has a length that is the same as the shape size, every
+    /// `Bool` is 0 or 1, every `Id` has a non-zero version, every `Str` is
+    /// UTF-8 followed only by zeros, and every union tag selects a variant,
+    /// whose fields are checked in turn.
     pub fn validate(&self, bytes: &[u8]) -> Result<(), InvalidValue> {
         let exp = self.size();
         let got = bytes.len();
@@ -385,6 +441,16 @@ impl Shape {
                 let version = at + offset_of!(Id, version);
                 if read_uint(bytes, version, 4) == 0 {
                     return Err(InvalidValue::InvalidOffset(version));
+                }
+            }
+            Kind::Str(cap) => {
+                let text = &bytes[at..(at + cap)];
+                let len = text.iter().position(|&b| b == 0).unwrap_or(*cap);
+                if std::str::from_utf8(&text[..len]).is_err() {
+                    return Err(InvalidValue::InvalidOffset(at));
+                }
+                if let Some(i) = text[len..].iter().position(|&b| b != 0) {
+                    return Err(InvalidValue::InvalidOffset(at + len + i));
                 }
             }
             Kind::Array(elem, len) => {
@@ -459,6 +525,7 @@ impl Kind {
             Kind::F32 => 10,
             Kind::F64 => 11,
             Kind::Id => 12,
+            Kind::Str(..) => STR,
             Kind::Array(..) => ARRAY,
             Kind::Struct(..) => STRUCT,
             Kind::Union(..) => UNION,
@@ -470,6 +537,7 @@ impl Kind {
     }
 }
 
+const STR: u8 = 16;
 const ARRAY: u8 = 13;
 const STRUCT: u8 = 14;
 const UNION: u8 = 15;
@@ -619,6 +687,17 @@ fn validate_fields(fields: &[Field], bytes: &[u8], at: usize) -> Result<(), Inva
         .try_for_each(|f| f.shape.validate_at(bytes, at + f.offset))
 }
 
+/// Copies each of `fields` from the value at `src` to `dst`.
+///
+/// # Safety
+/// As `Shape::copy_value`, for the structure holding `fields`.
+unsafe fn copy_fields(fields: &[Field], src: *const u8, dst: *mut u8) {
+    for f in fields {
+        // SAFETY: the field lies within the value.
+        unsafe { f.shape.copy_value(src.add(f.offset), dst.add(f.offset)) };
+    }
+}
+
 /// The native-endian unsigned integer of `size` bytes, at most 8, at `at`.
 fn read_uint(bytes: &[u8], at: usize, size: usize) -> u64 {
     let mut buf = [0u8; 8];
@@ -628,6 +707,16 @@ fn read_uint(bytes: &[u8], at: usize, size: usize) -> u64 {
     #[cfg(target_endian = "big")]
     buf[(8 - size)..].copy_from_slice(src);
     u64::from_ne_bytes(buf)
+}
+
+/// Writes `value` as a native-endian unsigned integer of `size` bytes, at
+/// most 8, at the start of `out`.
+pub(crate) fn write_uint(out: &mut [u8], size: usize, value: u64) {
+    let bytes = value.to_ne_bytes();
+    #[cfg(target_endian = "little")]
+    out[..size].copy_from_slice(&bytes[..size]);
+    #[cfg(target_endian = "big")]
+    out[..size].copy_from_slice(&bytes[(8 - size)..]);
 }
 
 /// Folds the flags of `fields` into `flags`, returning the bytes they cover.
@@ -654,17 +743,6 @@ const fn merge_fields(flags: &mut Flags, fields: &'static [Field]) -> usize {
 /// - Every byte that no field covers is padding.
 /// - Every bit pattern that passes `SHAPE`'s validation is a valid `Self`.
 pub unsafe trait Native: HasMeta {
-    const SHAPE: &'static Shape;
-}
-
-/// A local type carrying the [`Shape`] of `Target`, for types that cannot
-/// implement [`Native`] themselves. Built with [`describe!`](crate::describe).
-///
-/// # Safety
-/// `SHAPE` describes `Target` under the same obligations as
-/// [`Native::SHAPE`] describes `Self`.
-pub unsafe trait Describes {
-    type Target: HasMeta;
     const SHAPE: &'static Shape;
 }
 

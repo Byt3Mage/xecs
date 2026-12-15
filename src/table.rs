@@ -9,13 +9,13 @@ use ahash::AHashMap;
 
 use crate::{
     InvalidValue, Native, Shape,
-    archetype::{Column, TableData},
-    component::is_valid_name,
-    id::{Id, allocator::NotAlive},
+    id::{Id, IdMap, allocator::NotAlive},
     macros::declare_id,
     memory::RowLayout,
+    memory::{Column, TableData},
     shape::{Field, Kind},
-    utils::{KeySlot, NonMaxU32, StaticKey, Statics},
+    utils::is_valid_name,
+    utils::{KeySlot, StaticKey, Statics},
 };
 
 declare_id!(TableId, "T");
@@ -27,6 +27,7 @@ pub struct TableKey {
     path: &'static str,
     aliases: &'static [&'static str],
     shape: &'static Shape,
+    layout: TableLayout,
 }
 
 impl TableKey {
@@ -36,12 +37,14 @@ impl TableKey {
         path: &'static str,
         aliases: &'static [&'static str],
         shape: &'static Shape,
+        layout: TableLayout,
     ) -> Self {
         Self {
             slot,
             path,
             aliases,
             shape,
+            layout,
         }
     }
 
@@ -77,6 +80,21 @@ impl TableKey {
     pub const fn shape(&self) -> &'static Shape {
         self.shape
     }
+
+    /// How the table stores its rows.
+    #[inline]
+    pub const fn layout(&self) -> TableLayout {
+        self.layout
+    }
+}
+
+/// How a table stores its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableLayout {
+    /// One column per field. Scanning one field reads only that field.
+    Columns,
+    /// One column of whole rows. Reading a whole row reads one place.
+    Rows,
 }
 
 impl StaticKey for TableKey {
@@ -112,49 +130,35 @@ pub fn static_tables() -> &'static [&'static TableKey] {
     &statics().keys
 }
 
-/// The row type of a table declared with `schema!`. Each field is stored in
-/// its own column.
+/// The row type of a table declared with `schema!`.
+///
+/// `Ref` and `Mut` view the whole table, with methods finding rows by id.
 ///
 /// # Safety
 /// - `Self::SHAPE` is a structure listing every field of `Self`, none
 ///   zero-sized.
 /// - `KEY` is in `TABLE_KEYS`, with `Self::SHAPE` as its shape.
-/// - `cols`, `cols_mut`, `row_ref`, and `row_mut` view column `i` as the
-///   field `i` of `SHAPE`.
+/// - `view` and `view_mut` read the columns as `KEY`'s layout stores them:
+///   column `i` stores field `i`, or column 0 stores whole rows.
 pub unsafe trait TableDef: Native {
-    /// A shared slice of each column, named by its field.
-    type Cols<'a>;
-    /// A unique slice of each column, named by its field.
-    type ColsMut<'a>;
-    /// A shared reference to each field of one row.
+    /// The table, read-only.
     type Ref<'a>;
-    /// A unique reference to each field of one row.
+    /// The table, with writable columns.
     type Mut<'a>;
 
     #[doc(hidden)]
     const KEY: &'static TableKey;
 
     /// # Safety
-    /// `data` holds the columns of this table.
+    /// `data` and `index` are this table's.
     #[doc(hidden)]
-    unsafe fn cols(data: &TableData) -> Self::Cols<'_>;
+    unsafe fn view<'a>(data: &'a TableData, index: RowIndex<'a>) -> Self::Ref<'a>;
 
     /// # Safety
-    /// `data` holds the columns of this table, and nothing else accesses
-    /// them while the result lives.
+    /// `data` and `index` are this table's, and nothing else accesses its
+    /// columns while the result lives.
     #[doc(hidden)]
-    unsafe fn cols_mut(data: &TableData) -> Self::ColsMut<'_>;
-
-    /// # Safety
-    /// `data` holds the columns of this table, and `row` is one of its rows.
-    #[doc(hidden)]
-    unsafe fn row_ref(data: &TableData, row: u32) -> Self::Ref<'_>;
-
-    /// # Safety
-    /// `data` holds the columns of this table, `row` is one of its rows, and
-    /// nothing else accesses that row while the result lives.
-    #[doc(hidden)]
-    unsafe fn row_mut(data: &TableData, row: u32) -> Self::Mut<'_>;
+    unsafe fn view_mut<'a>(data: &'a TableData, index: RowIndex<'a>) -> Self::Mut<'a>;
 }
 
 /// Fails compilation unless every field of `shape`, a structure, has a size.
@@ -257,58 +261,55 @@ impl<'a, T> Index<u32> for ColMut<'a, T> {
     }
 }
 
-/// The ids and columns of table `T`.
-pub struct Rows<'a, T: TableDef> {
-    /// The id of each row.
-    pub ids: &'a [Id],
-    pub cols: T::Cols<'a>,
-    index: &'a PagedIndex,
+/// The ids of a table's rows and the row of each id.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct RowIndex<'a> {
+    ids: &'a [Id],
+    index: &'a IdMap<u32>,
 }
 
-impl<T: TableDef> Rows<'_, T> {
+impl<'a> RowIndex<'a> {
+    /// The id of each row.
+    #[inline(always)]
+    pub fn ids(self) -> &'a [Id] {
+        self.ids
+    }
+
     /// The row of `id`, if the table holds one.
-    #[inline]
-    pub fn row(&self, id: Id) -> Option<u32> {
-        find(self.index, self.ids, id)
+    #[inline(always)]
+    pub fn find(self, id: Id) -> Option<u32> {
+        self.index.get(id)
     }
 }
 
-/// The ids and columns of table `T`, with the columns writable.
-pub struct RowsMut<'a, T: TableDef> {
-    /// The id of each row.
-    pub ids: &'a [Id],
-    pub cols: T::ColsMut<'a>,
-    index: &'a PagedIndex,
-}
-
-impl<T: TableDef> RowsMut<'_, T> {
-    /// The row of `id`, if the table holds one.
-    #[inline]
-    pub fn row(&self, id: Id) -> Option<u32> {
-        find(self.index, self.ids, id)
-    }
-}
-
-/// Rows with one column per field of a row shape, at most one row per id.
-pub(crate) struct Table {
+/// Rows of a row shape, at most one per id.
+pub(crate) struct Store {
     pub(crate) name: Cow<'static, str>,
     pub(crate) shape: &'static Shape,
-    /// The fields of `shape`. Column `i` stores field `i`.
+    /// The fields of `shape`.
     fields: &'static [Field],
+    /// Columns: column `i` stores field `i`. Rows: column 0 stores whole rows,
+    /// when there are fields.
+    pub(crate) layout: TableLayout,
     data: TableData,
-    index: PagedIndex,
+    index: IdMap<u32>,
 }
 
-impl Table {
+impl Store {
     /// The table of rows of `shape`, a structure whose fields have sizes.
-    fn new(name: Cow<'static, str>, shape: &'static Shape) -> Self {
+    fn new(name: Cow<'static, str>, shape: &'static Shape, layout: TableLayout) -> Self {
         let Kind::Struct(fields) = shape.kind() else {
             unreachable!("a table's row is a structure")
         };
 
-        let columns = fields
-            .iter()
-            .map(|f| RowLayout::new(f.shape.layout()).map(Column::new))
+        let layouts = match layout {
+            TableLayout::Rows if !fields.is_empty() => vec![shape.layout()],
+            _ => fields.iter().map(|f| f.shape.layout()).collect(),
+        };
+        let columns = layouts
+            .into_iter()
+            .map(|l| RowLayout::new(l).map(Column::new))
             .collect::<Option<Box<_>>>()
             .expect("a table's fields have sizes");
 
@@ -316,20 +317,71 @@ impl Table {
             name,
             shape,
             fields,
+            layout,
             data: TableData::new(columns),
-            index: PagedIndex::default(),
+            index: IdMap::default(),
         }
     }
 
     /// The row of `id`, if the table holds one.
     #[inline(always)]
-    pub(crate) fn row(&self, id: Id) -> Option<u32> {
-        find(&self.index, self.data.ids(), id)
+    fn row(&self, id: Id) -> Option<u32> {
+        self.index.get(id)
     }
 
     #[inline(always)]
-    pub(crate) fn data(&self) -> &TableData {
-        &self.data
+    fn index(&self) -> RowIndex<'_> {
+        RowIndex {
+            ids: self.data.ids(),
+            index: &self.index,
+        }
+    }
+
+    /// The table as `T`.
+    ///
+    /// # Safety
+    /// This is `T`'s table.
+    #[inline(always)]
+    pub(crate) unsafe fn view<T: TableDef>(&self) -> T::Ref<'_> {
+        // SAFETY: forwarded from the caller.
+        unsafe { T::view(&self.data, self.index()) }
+    }
+
+    /// The table as `T`, with writable columns.
+    ///
+    /// # Safety
+    /// This is `T`'s table, and nothing else accesses its columns while the
+    /// result lives.
+    #[inline(always)]
+    pub(crate) unsafe fn view_mut<T: TableDef>(&self) -> T::Mut<'_> {
+        // SAFETY: forwarded from the caller.
+        unsafe { T::view_mut(&self.data, self.index()) }
+    }
+
+    /// Whether column 0 stores whole rows.
+    #[inline(always)]
+    fn whole(&self) -> bool {
+        self.layout == TableLayout::Rows && !self.fields.is_empty()
+    }
+
+    /// Field `i` of `row`.
+    ///
+    /// # Safety
+    /// `i` is a field, and `row` is within capacity.
+    #[inline(always)]
+    unsafe fn field(&self, i: usize, row: u32) -> *mut u8 {
+        // SAFETY: the layout places field `i` in this column at this offset.
+        unsafe {
+            match self.whole() {
+                false => self.data.column(i as u32).row(row).as_ptr(),
+                true => self
+                    .data
+                    .column(0)
+                    .row(row)
+                    .as_ptr()
+                    .add(self.fields[i].offset),
+            }
+        }
     }
 
     /// Copies the row at `src`, one value of `shape`, into `id`'s row,
@@ -341,42 +393,64 @@ impl Table {
     unsafe fn put(&mut self, id: Id, src: *const u8) {
         let row = self.row(id).unwrap_or_else(|| {
             self.data.reserve(1);
-            // SAFETY: one row is reserved, and every column is written below.
+            // SAFETY: one row is reserved, and every field is written below.
             let row = unsafe { self.data.push_row(id) };
-            self.index.insert(id.index, row);
+            self.index.insert(id, row);
             row
         });
 
-        for (i, f) in self.fields.iter().enumerate() {
-            // SAFETY: column `i` stores field `i`, whose value is at
-            // `src + offset`, and `row` is within capacity.
+        if self.whole() {
+            // SAFETY: column 0 stores whole rows, and `row` is within
+            // capacity.
             unsafe {
-                let src = src.add(f.offset);
-                let dst = self.data.column(i as u32).row(row).as_ptr();
-                src.copy_to_nonoverlapping(dst, f.shape.size());
+                let dst = self.data.column(0).row(row).as_ptr();
+                src.copy_to_nonoverlapping(dst, self.shape.size());
             }
+            return;
+        }
+
+        for (i, f) in self.fields.iter().enumerate() {
+            // SAFETY: field `i`'s value is at `src + offset`, and `row` is
+            // within capacity.
+            unsafe {
+                src.add(f.offset)
+                    .copy_to_nonoverlapping(self.field(i, row), f.shape.size())
+            };
         }
     }
 
     /// Copies `id`'s row into `dst`, one value of `shape`. Returns whether
-    /// the table holds a row for `id`. Bytes of `dst` outside every field are
-    /// left as they are.
+    /// the table holds a row for `id`.
+    ///
+    /// With `padding`, a whole stored row is copied in one piece, padding
+    /// bytes included. Otherwise only fields are copied, and bytes of `dst`
+    /// outside every field are left as they are.
     ///
     /// # Safety
-    /// `dst` points to writable bytes for one value of `shape`.
-    unsafe fn read(&self, id: Id, dst: *mut u8) -> bool {
+    /// `dst` points to writable bytes for one value of `shape`, which may be
+    /// left uninitialized when `padding` is set.
+    unsafe fn read(&self, id: Id, dst: *mut u8, padding: bool) -> bool {
         let Some(row) = self.row(id) else {
             return false;
         };
 
-        for (i, f) in self.fields.iter().enumerate() {
-            // SAFETY: column `i` stores field `i`, whose value goes to
-            // `dst + offset`, and `row` is a row of the table.
+        if padding && self.whole() {
+            // SAFETY: column 0 stores whole rows, and `row` is a row of the
+            // table.
             unsafe {
-                let src = self.data.column(i as u32).row(row).as_ptr();
-                let dst = dst.add(f.offset);
-                src.copy_to_nonoverlapping(dst, f.shape.size());
+                let src = self.data.column(0).row(row).as_ptr();
+                src.copy_to_nonoverlapping(dst, self.shape.size());
             }
+            return true;
+        }
+
+        for (i, f) in self.fields.iter().enumerate() {
+            // SAFETY: field `i`'s value goes to `dst + offset`, and `row` is a
+            // row of the table.
+            unsafe {
+                self.field(i, row)
+                    .copy_to_nonoverlapping(dst.add(f.offset), f.shape.size())
+            };
         }
         true
     }
@@ -389,7 +463,7 @@ impl Table {
         };
 
         if let Some(moved) = self.data.swap_remove_row(row) {
-            self.index.insert(moved.index, row);
+            self.index.insert(moved, row);
         }
 
         self.index.remove(id.index);
@@ -400,7 +474,7 @@ impl Table {
 /// The tables of one `Ecs`: every static table, by its id, followed by the
 /// runtime tables.
 pub(crate) struct Tables {
-    list: Vec<Table>,
+    list: Vec<Store>,
     /// Names and aliases of runtime tables.
     names: AHashMap<Box<str>, TableId>,
 }
@@ -409,7 +483,7 @@ impl Tables {
     pub(crate) fn new() -> Self {
         let list = static_tables()
             .iter()
-            .map(|k| Table::new(Cow::Borrowed(k.path), k.shape))
+            .map(|k| Store::new(Cow::Borrowed(k.path), k.shape, k.layout))
             .collect();
         Self {
             list,
@@ -419,7 +493,7 @@ impl Tables {
 
     /// The table `id`, if it is one of this `Ecs`'s.
     #[inline]
-    pub(crate) fn get(&self, id: TableId) -> Option<&Table> {
+    pub(crate) fn get(&self, id: TableId) -> Option<&Store> {
         self.list.get(id.index())
     }
 
@@ -432,11 +506,13 @@ impl Tables {
         }
     }
 
-    /// Registers a table named `name` whose rows are values of `shape`.
+    /// Registers a table named `name` whose rows are values of `shape`,
+    /// stored in `layout`.
     pub(crate) fn new_table(
         &mut self,
         name: &str,
         shape: &'static Shape,
+        layout: TableLayout,
     ) -> Result<TableId, NewTableError> {
         if !is_valid_name(name) {
             return Err(NewTableError::InvalidName(name.into()));
@@ -454,7 +530,8 @@ impl Tables {
 
         let id = TableId::from_raw(self.list.len() as u32).ok_or(NewTableError::TooManyTables)?;
         self.names.insert(name.into(), id);
-        self.list.push(Table::new(Cow::Owned(name.into()), shape));
+        self.list
+            .push(Store::new(Cow::Owned(name.into()), shape, layout));
         Ok(id)
     }
 
@@ -494,10 +571,11 @@ impl Tables {
     pub(crate) fn row<T: TableDef>(&self, id: Id) -> Option<T> {
         let mut row = MaybeUninit::<T>::uninit();
         // SAFETY: `T`'s table has `T::SHAPE` as its shape, which lists every
-        // field of `T`, so a found row initializes `row`.
+        // field of `T`, so a found row initializes `row`, whose padding may
+        // be uninitialized.
         unsafe {
             self[T::KEY]
-                .read(id, row.as_mut_ptr().cast())
+                .read(id, row.as_mut_ptr().cast(), true)
                 .then(|| row.assume_init())
         }
     }
@@ -512,33 +590,24 @@ impl Tables {
     ) -> Result<bool, TableError> {
         let t = self.get(table).ok_or(TableError::UnknownTable(table))?;
         check_size(t.shape, bytes.len())?;
-        // SAFETY: `bytes` holds one value of the shape.
-        Ok(unsafe { t.read(id, bytes.as_mut_ptr()) })
+        // SAFETY: `bytes` holds one value of the shape, and its bytes stay
+        // initialized as only fields are copied.
+        Ok(unsafe { t.read(id, bytes.as_mut_ptr(), false) })
     }
 
-    /// The ids and columns of `T`.
+    /// Table `T`.
     #[inline]
-    pub(crate) fn rows<T: TableDef>(&self) -> Rows<'_, T> {
-        let t = &self[T::KEY];
-        // SAFETY: `t` is `T`'s table.
-        Rows {
-            ids: t.data.ids(),
-            cols: unsafe { T::cols(&t.data) },
-            index: &t.index,
-        }
+    pub(crate) fn view<T: TableDef>(&self) -> T::Ref<'_> {
+        // SAFETY: this is `T`'s table.
+        unsafe { self[T::KEY].view::<T>() }
     }
 
-    /// The ids and writable columns of `T`.
+    /// Table `T`, with writable columns.
     #[inline]
-    pub(crate) fn rows_mut<T: TableDef>(&mut self) -> RowsMut<'_, T> {
-        let t = &self[T::KEY];
-        // SAFETY: `t` is `T`'s table, and `self` is borrowed uniquely for as
-        // long as the columns.
-        RowsMut {
-            ids: t.data.ids(),
-            cols: unsafe { T::cols_mut(&t.data) },
-            index: &t.index,
-        }
+    pub(crate) fn view_mut<T: TableDef>(&mut self) -> T::Mut<'_> {
+        // SAFETY: this is `T`'s table, and `self` is borrowed uniquely for as
+        // long as the result.
+        unsafe { self[T::KEY].view_mut::<T>() }
     }
 
     /// Removes `id`'s row of `table`. Returns whether `table` held one.
@@ -558,33 +627,33 @@ impl Tables {
 }
 
 impl std::ops::Index<TableId> for Tables {
-    type Output = Table;
+    type Output = Store;
 
     #[inline(always)]
-    fn index(&self, index: TableId) -> &Table {
+    fn index(&self, index: TableId) -> &Store {
         &self.list[index.index()]
     }
 }
 
 impl std::ops::IndexMut<TableId> for Tables {
     #[inline(always)]
-    fn index_mut(&mut self, index: TableId) -> &mut Table {
+    fn index_mut(&mut self, index: TableId) -> &mut Store {
         &mut self.list[index.index()]
     }
 }
 
 impl std::ops::Index<&'static TableKey> for Tables {
-    type Output = Table;
+    type Output = Store;
 
     #[inline(always)]
-    fn index(&self, index: &'static TableKey) -> &Table {
+    fn index(&self, index: &'static TableKey) -> &Store {
         &self[index.id()]
     }
 }
 
 impl std::ops::IndexMut<&'static TableKey> for Tables {
     #[inline(always)]
-    fn index_mut(&mut self, index: &'static TableKey) -> &mut Table {
+    fn index_mut(&mut self, index: &'static TableKey) -> &mut Store {
         &mut self[index.id()]
     }
 }
@@ -596,61 +665,5 @@ fn check_size(shape: &Shape, got: usize) -> Result<(), InvalidValue> {
     match exp == got {
         true => Ok(()),
         false => Err(InvalidValue::SizeMismatch { exp, got }),
-    }
-}
-
-/// The row of `id` in a table whose rows have the ids `ids`.
-#[inline(always)]
-fn find(index: &PagedIndex, ids: &[Id], id: Id) -> Option<u32> {
-    index.get(id.index).filter(|&r| ids[r as usize] == id)
-}
-
-const PAGE_BITS: u32 = 10;
-const PAGE_LEN: usize = 1 << PAGE_BITS;
-const PAGE_MASK: u32 = (PAGE_LEN as u32) - 1;
-
-type Page = [Option<NonMaxU32>; PAGE_LEN];
-
-/// Rows keyed by id index. Pages of `PAGE_LEN` slots are allocated on first
-/// use. Every row in a table belongs to a live id, so a slot holding a row
-/// belongs to the live id at its index.
-#[derive(Default)]
-struct PagedIndex {
-    pages: Vec<Option<Box<Page>>>,
-}
-
-impl PagedIndex {
-    /// The row stored for `index`.
-    #[inline(always)]
-    fn get(&self, index: u32) -> Option<u32> {
-        let page = self.pages.get((index >> PAGE_BITS) as usize)?.as_deref()?;
-        page[(index & PAGE_MASK) as usize].map(NonMaxU32::get)
-    }
-
-    /// Stores `row` for `index`, replacing any row stored for it.
-    ///
-    /// # Panics
-    /// Panics if `row` is `u32::MAX`.
-    fn insert(&mut self, index: u32, row: u32) {
-        let page = (index >> PAGE_BITS) as usize;
-
-        if self.pages.len() <= page {
-            self.pages.resize_with(page + 1, || None);
-        }
-
-        let page = self.pages[page].get_or_insert_with(|| {
-            // SAFETY: an all-zero `Option<NonMaxU32>` is `None`.
-            unsafe { Box::<Page>::new_zeroed().assume_init() }
-        });
-
-        page[(index & PAGE_MASK) as usize] =
-            Some(NonMaxU32::new(row).expect("row index is u32::MAX"));
-    }
-
-    /// Removes the row stored for `index`, if any.
-    fn remove(&mut self, index: u32) {
-        if let Some(Some(page)) = self.pages.get_mut((index >> PAGE_BITS) as usize) {
-            page[(index & PAGE_MASK) as usize] = None;
-        }
     }
 }

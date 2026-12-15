@@ -1,10 +1,10 @@
 use std::mem::{self, size_of};
 
-use crate::{Ecs, Id, IdsExhausted, NotAlive, SetDef, TableDef, ValuesOf};
+use crate::{Ecs, Id, IdsExhausted, Relation, SetDef, TableDef, ValuesOf};
 
 /// Applies one command to `ecs`: the id it acts on and its payload, read
-/// unaligned. Fails when the id is not alive.
-type ApplyFn = unsafe fn(&mut Ecs, Id, *const u8) -> Result<(), NotAlive>;
+/// unaligned. Returns whether the command did anything.
+type ApplyFn = unsafe fn(&mut Ecs, Id, *const u8) -> bool;
 
 /// One recorded command, followed in the buffer by `len` payload bytes.
 #[derive(Clone, Copy)]
@@ -41,8 +41,9 @@ impl CommandBuffer {
     }
 
     /// Applies every command to `ecs`, in the order recorded, and empties
-    /// the buffer. A command whose id is not alive when it is applied does
-    /// nothing. Returns how many commands did nothing.
+    /// the buffer. A command whose ids are not alive when it is applied, or
+    /// whose relating fails, does nothing. Returns how many commands did
+    /// nothing.
     pub fn apply(&mut self, ecs: &mut Ecs) -> usize {
         ecs.settle();
 
@@ -57,7 +58,7 @@ impl CommandBuffer {
                 let start = bytes.as_ptr().add(at);
                 let header = start.cast::<Header>().read_unaligned();
                 let payload = start.add(size_of::<Header>());
-                skipped += (header.apply)(ecs, header.id, payload).is_err() as usize;
+                skipped += !(header.apply)(ecs, header.id, payload) as usize;
                 at += size_of::<Header>() + (header.len as usize);
             }
         }
@@ -153,6 +154,29 @@ impl Commands<'_> {
         // SAFETY: `evict::<T>` reads no payload.
         unsafe { self.buf.push(apply::evict::<T>, id, ()) };
     }
+
+    /// Records relating `src` to `tgt` in `R`, with the default payload.
+    #[inline]
+    pub fn relate<R: Relation>(&mut self, src: Id, tgt: Id)
+    where
+        R::Payload: Default,
+    {
+        self.relate_with::<R>(src, tgt, R::Payload::default());
+    }
+
+    /// Records relating `src` to `tgt` in `R`, with `payload`.
+    #[inline]
+    pub fn relate_with<R: Relation>(&mut self, src: Id, tgt: Id, payload: R::Payload) {
+        // SAFETY: `relate::<R>` reads its payload as `(Id, R::Payload)`.
+        unsafe { self.buf.push(apply::relate::<R>, src, (tgt, payload)) };
+    }
+
+    /// Records removing the edge from `src` to `tgt` in `R`.
+    #[inline]
+    pub fn unrelate<R: Relation>(&mut self, src: Id, tgt: Id) {
+        // SAFETY: `unrelate::<R>` reads its payload as an `Id`.
+        unsafe { self.buf.push(apply::unrelate::<R>, src, tgt) };
+    }
 }
 
 /// The apply function of each command. Each reads its payload unaligned.
@@ -161,51 +185,50 @@ mod apply {
 
     /// # Safety
     /// `payload` points to a `ValuesOf<S>`.
-    pub(super) unsafe fn write<S: SetDef>(
-        ecs: &mut Ecs,
-        id: Id,
-        payload: *const u8,
-    ) -> Result<(), NotAlive> {
+    pub(super) unsafe fn write<S: SetDef>(ecs: &mut Ecs, id: Id, payload: *const u8) -> bool {
         // SAFETY: forwarded from the caller.
         ecs.write::<S>(id, unsafe {
             payload.cast::<ValuesOf<S>>().read_unaligned()
         })
+        .is_ok()
     }
 
-    pub(super) unsafe fn remove<S: SetDef>(
-        ecs: &mut Ecs,
-        id: Id,
-        _: *const u8,
-    ) -> Result<(), NotAlive> {
-        ecs.remove::<S>(id)
+    pub(super) unsafe fn remove<S: SetDef>(ecs: &mut Ecs, id: Id, _: *const u8) -> bool {
+        ecs.remove::<S>(id).is_ok()
     }
 
-    pub(super) unsafe fn delete(ecs: &mut Ecs, id: Id, _: *const u8) -> Result<(), NotAlive> {
-        ecs.delete(id)
+    pub(super) unsafe fn delete(ecs: &mut Ecs, id: Id, _: *const u8) -> bool {
+        ecs.delete(id).is_ok()
     }
 
     /// # Safety
     /// `payload` points to a `T`.
-    pub(super) unsafe fn put<T: TableDef>(
-        ecs: &mut Ecs,
-        id: Id,
-        payload: *const u8,
-    ) -> Result<(), NotAlive> {
+    pub(super) unsafe fn put<T: TableDef>(ecs: &mut Ecs, id: Id, payload: *const u8) -> bool {
         // SAFETY: forwarded from the caller.
         ecs.put(id, unsafe { payload.cast::<T>().read_unaligned() })
+            .is_ok()
     }
 
-    pub(super) unsafe fn evict<T: TableDef>(
-        ecs: &mut Ecs,
-        id: Id,
-        _: *const u8,
-    ) -> Result<(), NotAlive> {
-        match ecs.is_alive(id) {
-            true => {
-                ecs.evict::<T>(id);
-                Ok(())
-            }
-            false => Err(NotAlive(id)),
+    pub(super) unsafe fn evict<T: TableDef>(ecs: &mut Ecs, id: Id, _: *const u8) -> bool {
+        ecs.is_alive(id) && {
+            ecs.evict::<T>(id);
+            true
         }
+    }
+
+    /// # Safety
+    /// `payload` points to an `(Id, R::Payload)`.
+    pub(super) unsafe fn relate<R: Relation>(ecs: &mut Ecs, src: Id, payload: *const u8) -> bool {
+        // SAFETY: forwarded from the caller.
+        let (tgt, payload) = unsafe { payload.cast::<(Id, R::Payload)>().read_unaligned() };
+        ecs.relate_with::<R>(src, tgt, payload).is_ok()
+    }
+
+    /// # Safety
+    /// `payload` points to an `Id`.
+    pub(super) unsafe fn unrelate<R: Relation>(ecs: &mut Ecs, src: Id, payload: *const u8) -> bool {
+        // SAFETY: forwarded from the caller.
+        let tgt = unsafe { payload.cast::<Id>().read_unaligned() };
+        ecs.unrelate::<R>(src, tgt).is_ok()
     }
 }

@@ -1,8 +1,8 @@
 use crate::{
     InvalidValue,
-    archetype::TableData,
     component::{ComponentId, registry::Components},
     id::allocator::{IdsExhausted, NotAlive},
+    memory::TableData,
 };
 
 /// Values for every sized field of one set, written into one row.
@@ -29,28 +29,22 @@ pub enum RowError {
     UnknownComponent(ComponentId),
     #[error("{0} is given more than once")]
     Repeated(ComponentId),
-    #[error("the repr of {component} is {expected} bytes, not {got}")]
-    WrongSize {
-        component: ComponentId,
-        expected: usize,
-        got: usize,
-    },
-    #[error("the repr of {component} is not a valid value: {invalid} ")]
+    #[error("the value of {component} is not a valid: {invalid} ")]
     Invalid {
         component: ComponentId,
         invalid: InvalidValue,
     },
-    #[error("the repr of {0} does not convert to a column value")]
-    Convert(ComponentId),
+    #[error("{0} belongs to a relation; only relating writes it")]
+    Managed(ComponentId),
 }
 
 /// The values of a row built at runtime, one per component, each as the
-/// bytes of its repr.
+/// bytes of its value.
 #[derive(Debug, Clone, Default)]
 pub struct RowBuf {
     /// Components given so far, ascending.
     ids: Vec<ComponentId>,
-    /// `(offset, len)` of each component's repr in `bytes`, parallel to `ids`.
+    /// `(offset, len)` of each component's value in `bytes`, parallel to `ids`.
     spans: Vec<(u32, u32)>,
     bytes: Vec<u8>,
 }
@@ -75,16 +69,16 @@ impl RowBuf {
         &self.ids
     }
 
-    /// Gives `component` the value whose repr is `repr`. A tag's repr is
-    /// empty. The repr is checked when the row is written.
-    pub fn put(&mut self, component: ComponentId, repr: &[u8]) -> Result<&mut Self, RowError> {
+    /// Gives `component` the value whose value is `value`. A tag's value is
+    /// empty. The value is checked when the row is written.
+    pub fn put(&mut self, component: ComponentId, value: &[u8]) -> Result<&mut Self, RowError> {
         let Err(pos) = self.ids.binary_search(&component) else {
             return Err(RowError::Repeated(component));
         };
         let offset = self.bytes.len() as u32;
-        self.bytes.extend_from_slice(repr);
+        self.bytes.extend_from_slice(value);
         self.ids.insert(pos, component);
-        self.spans.insert(pos, (offset, repr.len() as u32));
+        self.spans.insert(pos, (offset, value.len() as u32));
         Ok(self)
     }
 }
@@ -98,7 +92,7 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
-    /// Checks each repr of `row` against its component's shape and converts it
+    /// Checks each value of `row` against its component's shape and converts it
     /// to the column value.
     pub(crate) fn stage(&mut self, row: &RowBuf, components: &Components) -> Result<(), RowError> {
         self.bytes.clear();
@@ -109,35 +103,18 @@ impl Staged {
                 .get(component)
                 .ok_or(RowError::UnknownComponent(component))?;
 
-            let repr = &row.bytes[(offset as usize)..((offset + len) as usize)];
-
-            if repr.len() != info.shape.size() {
-                return Err(RowError::WrongSize {
-                    component,
-                    expected: info.shape.size(),
-                    got: repr.len(),
-                });
+            if info.managed {
+                return Err(RowError::Managed(component));
             }
 
+            let value = &row.bytes[(offset as usize)..((offset + len) as usize)];
+
             info.shape
-                .validate(repr)
+                .validate(value)
                 .map_err(|invalid| RowError::Invalid { component, invalid })?;
 
             let Some(layout) = info.row else { continue };
-            let start = self.bytes.len();
-
-            match info.conversion {
-                None => self.bytes.extend_from_slice(repr),
-                Some(conv) => {
-                    self.bytes.resize(start + layout.size(), 0);
-                    // SAFETY:
-                    // - `repr` is one value of the conversion's repr: it has the
-                    //   repr's size and passed its shape's validation.
-                    // - the slot at `start` holds one value of its column type.
-                    unsafe { conv.from_repr(repr.as_ptr(), self.bytes.as_mut_ptr().add(start), 1) }
-                        .map_err(|_| RowError::Convert(component))?;
-                }
-            }
+            self.bytes.extend_from_slice(value);
             self.lens.push(layout.size() as u32);
         }
 

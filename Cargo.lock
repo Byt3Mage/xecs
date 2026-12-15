@@ -209,7 +209,15 @@ dependencies = [
  "hashbrown",
  "linkme",
  "thiserror",
+ "xecs_blueprint",
  "xecs_macros",
+]
+
+[[package]]
+name = "xecs_blueprint"
+version = "0.1.0"
+dependencies = [
+ "ahash",
 ]
 
 [[package]]

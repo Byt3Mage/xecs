@@ -160,3 +160,15 @@ pub(crate) const fn str_eq(a: &str, b: &str) -> bool {
 
     true
 }
+
+/// Whether `name` is one or more identifiers joined by `::`, the form
+/// `schema!` gives static component names.
+pub(crate) fn is_valid_name(name: &str) -> bool {
+    name.split("::").all(|segment| {
+        let mut chars = segment.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || (c == '_'))
+            && chars.all(|c| c.is_ascii_alphanumeric() || (c == '_'))
+    })
+}

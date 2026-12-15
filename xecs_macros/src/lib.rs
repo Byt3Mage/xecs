@@ -5,7 +5,11 @@ mod native;
 
 /// Implements `xecs::Native` for a struct, or for an enum with
 /// `#[repr(uN)]` or `#[repr(C, uN)]`. Every field must be `Native`, or name
-/// a describer of its type with `#[native(with = Describer)]`.
+/// the data type standing for its type with `#[native(with = DataType)]`,
+/// such as a handle declared with `bind!`.
+///
+/// `#[native(path = name::space::Name)]` on the type registers it under that
+/// path. A registered type cannot be generic.
 ///
 /// Deriving asserts that any field values that are individually valid form
 /// a valid value: the type has no invariants of its own.

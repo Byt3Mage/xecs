@@ -10,8 +10,8 @@ schema! {
 
     pub component Hp: f32;
     pub component Alive: bool;
-    pub component Facing: glam::Vec3A => [f32; 3];
-    pub component Target: Option<Id> => Opt<Id>;
+    pub component Facing: [f32; 3];
+    pub component Target: Opt<Id>;
     pub component Player;
 }
 
@@ -19,7 +19,7 @@ fn f32s(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
-/// The repr of `Opt::<Id>::Some` holding an id of `index` and `version`,
+/// The bytes of `Opt::<Id>::Some` holding an id of `index` and `version`,
 /// built from the shape, and the offset of the id within it.
 fn some_target(index: u32, version: u32) -> (Vec<u8>, usize) {
     let Kind::Union(_, variants) = Opt::<Id>::SHAPE.kind() else {
@@ -81,7 +81,7 @@ fn rows_and_typed_writes_share_archetypes() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn converted_components_take_their_repr() -> Result<(), Box<dyn Error>> {
+fn array_and_union_components_take_their_bytes() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
 
     let mut row = RowBuf::new();
@@ -89,14 +89,17 @@ fn converted_components_take_their_repr() -> Result<(), Box<dyn Error>> {
         .put(Target::KEY.id(), &some_target(9, 1).0)?;
     let a = ecs.insert_row(&row)?;
 
-    assert_eq!(*ecs.get::<&Facing>(a)?, glam::Vec3A::new(1.0, 2.0, 3.0));
-    assert_eq!(*ecs.get::<&Target>(a)?, Some(Id::new(9, NonZeroU32::MIN)));
+    assert_eq!(*ecs.get::<&Facing>(a)?, [1.0, 2.0, 3.0]);
+    assert_eq!(
+        ecs.get::<&Target>(a)?.get(),
+        Some(Id::new(9, NonZeroU32::MIN))
+    );
 
     Ok(())
 }
 
 #[test]
-fn invalid_reprs_are_rejected_and_nothing_is_written() -> Result<(), Box<dyn Error>> {
+fn invalid_values_are_rejected_and_nothing_is_written() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
     let a = insert!(ecs, {Hp: 1.0})?;
 
@@ -135,9 +138,8 @@ fn invalid_reprs_are_rejected_and_nothing_is_written() -> Result<(), Box<dyn Err
     row.put(Hp::KEY.id(), &[0, 0])?;
     assert!(matches!(
         ecs.write_row(a, &row),
-        Err(RowError::WrongSize {
-            expected: 4,
-            got: 2,
+        Err(RowError::Invalid {
+            invalid: InvalidValue::SizeMismatch { exp: 4, got: 2 },
             ..
         })
     ));

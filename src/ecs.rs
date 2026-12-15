@@ -1,5 +1,8 @@
 use std::{mem, num::NonZeroU32, sync::atomic::AtomicU32};
 
+use ahash::AHashMap;
+use xecs_blueprint::Template;
+
 use crate::{
     GetError, IdsExhausted, Query, QueryData, QueryFilter, ReadOnlyData, Shape,
     archetype::{self, Archetype},
@@ -14,9 +17,13 @@ use crate::{
         allocator::{EntryFlags, IdAllocator, IdRecord, NotAlive},
     },
     query::{self, access},
+    relation::{
+        self, NewRelationError, RelMut, RelRef, RelateError, Relation, RelationDesc, RelationId,
+        Relations,
+    },
     row::{RowBuf, RowError, Staged},
-    set::{SetDef, Sets, Typed, ValuesOf, assert_distinct},
-    table::{NewTableError, Rows, RowsMut, TableDef, TableError, TableId, Tables},
+    set::{SetDef, Sets, Typed, ValuesOf, assert_writable},
+    table::{NewTableError, TableDef, TableError, TableId, TableLayout, Tables},
 };
 
 fn ecs_id_allocate() -> u32 {
@@ -31,6 +38,11 @@ pub struct Ecs {
     pub(crate) sets: Sets,
     pub(crate) archetypes: Archetypes,
     pub(crate) tables: Tables,
+    pub(crate) relations: Relations,
+    /// Data types declared at runtime, by path.
+    pub(crate) types: AHashMap<Box<str>, &'static Shape>,
+    /// Templates declared by loaded blueprints, by path.
+    pub(crate) templates: AHashMap<Box<str>, Template>,
     /// Scratch space for checked runtime rows, kept between writes.
     staged: Staged,
 }
@@ -50,6 +62,9 @@ impl Ecs {
             sets: Sets::new(),
             archetypes: Archetypes::new(),
             tables: Tables::new(),
+            relations: Relations::new(),
+            types: AHashMap::new(),
+            templates: AHashMap::new(),
             staged: Staged::default(),
         }
     }
@@ -69,6 +84,12 @@ impl Ecs {
     #[inline]
     pub fn component_name(&self, id: ComponentId) -> Option<&str> {
         self.components.get(id).map(|info| &*info.name)
+    }
+
+    /// The data shape of the component `id`, if it is registered.
+    #[inline]
+    pub fn component_shape(&self, id: ComponentId) -> Option<&'static Shape> {
+        self.components.get(id).map(|info| info.shape)
     }
 
     /// The component named or aliased `name`.
@@ -103,7 +124,7 @@ impl Ecs {
     /// Creates an [Id] holding `values`, one per component of `S`.
     #[inline]
     pub fn insert<S: SetDef>(&mut self, values: ValuesOf<S>) -> Result<Id, IdsExhausted> {
-        const { assert_distinct::<S::Components>() };
+        const { assert_writable::<S::Components>() };
         // SAFETY: `S::id()` is the set of `S::Components`, and its typed
         // values write each sized component in field order.
         unsafe { archetypes::create(self, S::id(), Typed::<S::Components>(values)) }
@@ -114,7 +135,7 @@ impl Ecs {
         &mut self,
         f: impl FnMut(usize, Id) -> ValuesOf<S>,
     ) -> Result<[Id; N], IdsExhausted> {
-        const { assert_distinct::<S::Components>() };
+        const { assert_writable::<S::Components>() };
         let mut ids = [Id::new(0, NonZeroU32::MIN); N];
         self.insert_many::<S>(&mut ids, f)?;
         Ok(ids)
@@ -128,7 +149,7 @@ impl Ecs {
         ids: &mut [Id],
         mut f: impl FnMut(usize, Id) -> ValuesOf<S>,
     ) -> Result<(), IdsExhausted> {
-        const { assert_distinct::<S::Components>() };
+        const { assert_writable::<S::Components>() };
         // SAFETY: as in `insert`, for every row.
         unsafe {
             archetypes::create_many(self, S::id(), ids, |i, id| Typed::<S::Components>(f(i, id)))
@@ -138,7 +159,7 @@ impl Ecs {
     /// Writes `values` to `id`'s components of `S`, adding those `id` lacks.
     #[inline(always)]
     pub fn write<S: SetDef>(&mut self, id: Id, values: ValuesOf<S>) -> Result<(), NotAlive> {
-        const { assert_distinct::<S::Components>() };
+        const { assert_writable::<S::Components>() };
         let r = self.ids.row(id)?;
         // SAFETY: `r` is live, and as in `insert` for the values.
         unsafe { archetypes::write(self, r, S::id(), Typed::<S::Components>(values)) };
@@ -148,7 +169,7 @@ impl Ecs {
     /// Removes `id`'s components of `S`, ignoring any it lacks.
     #[inline(always)]
     pub fn remove<S: SetDef>(&mut self, id: Id) -> Result<(), NotAlive> {
-        const { assert_distinct::<S::Components>() };
+        const { assert_writable::<S::Components>() };
         let r = self.ids.row(id)?;
         archetypes::remove(self, r, S::id());
         Ok(())
@@ -186,11 +207,12 @@ impl Ecs {
     /// Removes `id`'s `components`, ignoring any it lacks.
     pub fn remove_ids(&mut self, id: Id, components: &[ComponentId]) -> Result<(), RowError> {
         let r = self.ids.row(id)?;
-        if let Some(&c) = components
-            .iter()
-            .find(|&&c| self.components.get(c).is_none())
-        {
-            return Err(RowError::UnknownComponent(c));
+        for &c in components {
+            match self.components.get(c) {
+                None => return Err(RowError::UnknownComponent(c)),
+                Some(info) if info.managed => return Err(RowError::Managed(c)),
+                Some(_) => {}
+            }
         }
         let sig = Signature::from(components);
         let set = self.sets.intern(&sig, &self.components);
@@ -219,27 +241,28 @@ impl Ecs {
         self.tables[T::KEY].evict(id)
     }
 
-    /// The ids and columns of table `T`.
+    /// Table `T`.
     #[inline]
-    pub fn table<T: TableDef>(&self) -> Rows<'_, T> {
-        self.tables.rows()
+    pub fn table<T: TableDef>(&self) -> T::Ref<'_> {
+        self.tables.view::<T>()
     }
 
-    /// The ids and writable columns of table `T`.
+    /// Table `T`, with writable columns.
     #[inline]
-    pub fn table_mut<T: TableDef>(&mut self) -> RowsMut<'_, T> {
-        self.tables.rows_mut()
+    pub fn table_mut<T: TableDef>(&mut self) -> T::Mut<'_> {
+        self.tables.view_mut::<T>()
     }
 
     /// Creates a runtime table named `name`, whose rows are values of
-    /// `shape`, a structure with one field per column.
+    /// `shape`, a structure with one field per column, stored in `layout`.
     #[inline]
     pub fn new_table(
         &mut self,
         name: &str,
         shape: &'static Shape,
+        layout: TableLayout,
     ) -> Result<TableId, NewTableError> {
-        self.tables.new_table(name, shape)
+        self.tables.new_table(name, shape, layout)
     }
 
     /// The table named or aliased `name`.
@@ -280,18 +303,201 @@ impl Ecs {
         self.tables.evict(table, id)
     }
 
-    /// Destroys `id`, its row, and its row in every table.
+    /// Destroys `id`, its row, its row in every table, and its edges. Sources
+    /// of `id` in a relation that deletes them with their target are
+    /// destroyed too.
     pub fn delete(&mut self, id: Id) -> Result<(), NotAlive> {
         self.settle();
 
-        let (r, flags) = self.ids.remove_id(id)?;
+        if !self.ids.flags(id)?.contains(EntryFlags::IN_RELATIONS) {
+            self.destroy(id);
+            return Ok(());
+        }
+
+        let mut doomed = vec![id];
+        while let Some(id) = doomed.pop() {
+            if let Ok(flags) = self.ids.flags(id) {
+                if flags.contains(EntryFlags::IN_RELATIONS) {
+                    relation::clear(self, id, &mut doomed);
+                }
+                self.destroy(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Destroys the live `id`, its row, and its row in every table.
+    fn destroy(&mut self, id: Id) {
+        let (r, flags) = self.ids.remove_id(id).expect("`id` is live");
         archetype::remove_id(self, r);
 
         if flags.contains(EntryFlags::IN_TABLES) {
             self.tables.evict_all(id);
         }
+    }
 
-        Ok(())
+    /// Relates `src` to `tgt` in `R`, with the default payload. With one
+    /// target per source, `src`'s edge is replaced; with one source per
+    /// target, `tgt`'s edge is replaced. Relating an existing edge replaces
+    /// its payload.
+    #[inline]
+    pub fn relate<R: Relation>(&mut self, src: Id, tgt: Id) -> Result<(), RelateError>
+    where
+        R::Payload: Default,
+    {
+        self.relate_with::<R>(src, tgt, R::Payload::default())
+    }
+
+    /// Relates `src` to `tgt` in `R`, with `payload`, as `relate` does.
+    #[inline]
+    pub fn relate_with<R: Relation>(
+        &mut self,
+        src: Id,
+        tgt: Id,
+        payload: R::Payload,
+    ) -> Result<(), RelateError> {
+        let rel = R::RELATION.id().index();
+        // SAFETY: `R` is a relation of every `Ecs`, and its payload shape is
+        // `R::Payload::SHAPE`.
+        unsafe { relation::relate(self, rel, src, tgt, (&raw const payload).cast()) }
+    }
+
+    /// Removes the edge from `src` to `tgt` in `R`. Returns whether there was
+    /// one.
+    #[inline]
+    pub fn unrelate<R: Relation>(&mut self, src: Id, tgt: Id) -> Result<bool, NotAlive> {
+        self.ids.row(src)?;
+        Ok(relation::unrelate(self, R::RELATION.id().index(), src, tgt))
+    }
+
+    /// Relation `R`.
+    #[inline]
+    pub fn relation<R: Relation>(&self) -> RelRef<'_, R> {
+        // SAFETY: `self` is borrowed for as long as the result, so nothing
+        // writes `R`.
+        unsafe { RelRef::new(self) }
+    }
+
+    /// Relation `R`, with writable payloads.
+    #[inline]
+    pub fn relation_mut<R: Relation>(&mut self) -> RelMut<'_, R> {
+        // SAFETY: `self` is borrowed uniquely for as long as the result.
+        unsafe { RelMut::new(self) }
+    }
+
+    /// Creates a runtime relation named `name`, with a component of the same
+    /// name on each source with edges.
+    #[inline]
+    pub fn new_relation(
+        &mut self,
+        name: &str,
+        desc: RelationDesc,
+    ) -> Result<RelationId, NewRelationError> {
+        relation::new_relation(self, name, desc)
+    }
+
+    /// The relation named or aliased `name`.
+    #[inline]
+    pub fn find_relation(&self, name: &str) -> Option<RelationId> {
+        self.relations.find(name)
+    }
+
+    /// The name of the relation `rel`, if it is one of this `Ecs`'s.
+    #[inline]
+    pub fn relation_name(&self, rel: RelationId) -> Option<&str> {
+        self.relations.get(rel).map(|r| &*r.name)
+    }
+
+    /// The properties of the relation `rel`, if it is one of this `Ecs`'s.
+    #[inline]
+    pub fn relation_desc(&self, rel: RelationId) -> Option<&RelationDesc> {
+        self.relations.get(rel).map(|r| &r.desc)
+    }
+
+    /// The component of the relation `rel`, if it is one of this `Ecs`'s.
+    #[inline]
+    pub fn relation_component(&self, rel: RelationId) -> Option<ComponentId> {
+        self.relations.get(rel).map(|r| r.component)
+    }
+
+    /// Relates `src` to `tgt` in `rel`, with the payload `bytes`, one value
+    /// of its payload shape, as `relate` does.
+    pub fn relate_bytes(
+        &mut self,
+        rel: RelationId,
+        src: Id,
+        tgt: Id,
+        bytes: &[u8],
+    ) -> Result<(), RelateError> {
+        let store = self
+            .relations
+            .get(rel)
+            .ok_or(RelateError::UnknownRelation(rel))?;
+        store.desc.payload.validate(bytes)?;
+        // SAFETY: `rel` is a relation of `self`, and `bytes` is a valid value
+        // of its payload shape.
+        unsafe { relation::relate(self, rel.index(), src, tgt, bytes.as_ptr()) }
+    }
+
+    /// Removes the edge from `src` to `tgt` in `rel`. Returns whether there
+    /// was one.
+    pub fn unrelate_from(
+        &mut self,
+        rel: RelationId,
+        src: Id,
+        tgt: Id,
+    ) -> Result<bool, RelateError> {
+        self.relations
+            .get(rel)
+            .ok_or(RelateError::UnknownRelation(rel))?;
+        self.ids.row(src)?;
+        Ok(relation::unrelate(self, rel.index(), src, tgt))
+    }
+
+    /// The shape of one edge of the relation `rel`, if it is one of this
+    /// `Ecs`'s: the target, then the payload.
+    #[inline]
+    pub fn relation_edge(&self, rel: RelationId) -> Option<&'static Shape> {
+        self.relations.get(rel).map(|r| r.edge)
+    }
+
+    /// Copies `id`'s edges in `rel`, in the order they were added, into
+    /// `out` as values of its edge shape, one after another, replacing what
+    /// `out` held. Padding bytes are zero. Returns how many edges were copied.
+    pub fn edges_into(
+        &self,
+        rel: RelationId,
+        id: Id,
+        out: &mut Vec<u8>,
+    ) -> Result<usize, RelateError> {
+        let store = self
+            .relations
+            .get(rel)
+            .ok_or(RelateError::UnknownRelation(rel))?;
+        let (first, len) = relation::edges(self, rel.index(), id);
+        let size = store.edge.size();
+
+        out.clear();
+        out.resize(len * size, 0);
+        for i in 0..len {
+            // SAFETY: edge `i` is a valid value of the edge shape, and `out`
+            // holds `len` of them.
+            unsafe {
+                store
+                    .edge
+                    .copy_value(first.add(i * size).as_ptr(), out.as_mut_ptr().add(i * size))
+            };
+        }
+        Ok(len)
+    }
+
+    /// The sources of `id`'s incoming edges in `rel`, in the order they were
+    /// added.
+    pub fn sources_of(&self, rel: RelationId, id: Id) -> Result<&[Id], RelateError> {
+        self.relations
+            .get(rel)
+            .ok_or(RelateError::UnknownRelation(rel))?;
+        Ok(relation::sources(self, rel.index(), id))
     }
 
     /// Checks if `id` has the `component`.

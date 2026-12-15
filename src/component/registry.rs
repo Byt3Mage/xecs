@@ -2,7 +2,8 @@ use ahash::AHashMap;
 
 use crate::{
     ComponentId,
-    component::{ComponentDesc, ComponentInfo, find_static, is_valid_name, static_components},
+    component::{ComponentDesc, ComponentInfo, find_static, static_components},
+    utils::is_valid_name,
 };
 
 /// A runtime component could not be registered. Nothing was registered.
@@ -75,6 +76,17 @@ impl Components {
 
         self.infos
             .push(ComponentInfo::from_desc(desc.name, desc.shape));
+        Ok(id)
+    }
+
+    /// Registers a relation's component from `desc`, as `new_component`
+    /// does. Only relating writes it.
+    pub(crate) fn new_managed(
+        &mut self,
+        desc: ComponentDesc,
+    ) -> Result<ComponentId, RegisterError> {
+        let id = self.new_component(desc)?;
+        self[id].managed = true;
         Ok(id)
     }
 }

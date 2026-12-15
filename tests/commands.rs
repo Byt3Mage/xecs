@@ -138,7 +138,7 @@ fn deleted_and_evicted_through_commands() -> Result<(), Box<dyn Error>> {
     assert_eq!(buf.apply(&mut ecs), 0);
     assert_eq!(ecs.row::<Link>(a), None);
     assert!(!ecs.is_alive(b));
-    assert_eq!(ecs.table::<Link>().ids.len(), 0);
+    assert_eq!(ecs.table::<Link>().len(), 0);
 
     Ok(())
 }

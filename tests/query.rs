@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{Ecs, Foreign, GetError, Id, QueryGetError, With, insert, schema};
+use xecs::{Ecs, GetError, Id, QueryGetError, Table, With, insert, schema};
 
 schema! {
     namespace test::query;
@@ -128,7 +128,7 @@ fn cached_gets_use_the_query() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn foreign_rows_are_found_by_id() -> Result<(), Box<dyn Error>> {
+fn table_terms_find_rows_by_id() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
     let a = insert!(ecs, { Pos: 1.0 })?;
     let b = insert!(ecs, { Pos: 2.0 })?;
@@ -149,10 +149,10 @@ fn foreign_rows_are_found_by_id() -> Result<(), Box<dyn Error>> {
     )?;
     ecs.put(b, Marked)?;
 
-    let mut q = ecs.query::<(&Pos, Foreign<&mut Threat>)>();
-    q.each(&mut ecs, |(p, t)| {
-        if let Some(t) = t {
-            *t.level += *p as u32;
+    let mut q = ecs.query::<(Id, &Pos, Table<&mut Threat>)>();
+    q.each(&mut ecs, |(id, p, mut t)| {
+        if let Some(r) = t.find(id) {
+            t.level[r] += *p as u32;
         }
     })?;
 
@@ -171,33 +171,42 @@ fn foreign_rows_are_found_by_id() -> Result<(), Box<dyn Error>> {
         })
     );
 
+    let mut q = ecs.query::<(Id, Table<&mut Threat>)>();
+    q.each(&mut ecs, |(id, mut t)| {
+        if let Some(target) = t.target(id)
+            && let Some(r) = t.find(target)
+        {
+            t.level[r] += 100;
+        }
+    })?;
+    assert_eq!(ecs.table::<Threat>().level(a), Some(102));
+    assert_eq!(ecs.table::<Threat>().level(c), Some(6));
+
     let mut seen = Vec::new();
-    let mut q = ecs.query::<(Id, Foreign<&Threat>, Foreign<&Marked>)>();
+    let mut q = ecs.query::<(Id, Table<&Threat>, Table<&Marked>)>();
     q.read(&ecs, |(id, t, m)| {
-        seen.push((id, t.map(|t| (*t.level, *t.target)), m.is_some()))
+        seen.push((
+            id,
+            t.row(id).map(|t| (t.level, t.target)),
+            m.find(id).is_some(),
+        ))
     })?;
     seen.sort();
     assert_eq!(
         seen,
         [
-            (a, Some((2, b)), false),
+            (a, Some((102, b)), false),
             (b, None, true),
             (c, Some((6, a)), false)
         ]
     );
 
-    let (p, t) = ecs.get_mut::<(&mut Pos, Foreign<&mut Threat>)>(c)?;
-    let t = t.unwrap();
+    let (p, mut t) = ecs.get_mut::<(&mut Pos, Table<&mut Threat>)>(c)?;
     *p = 0.0;
-    *t.target = c;
-    assert_eq!(
-        ecs.row::<Threat>(c),
-        Some(Threat {
-            level: 6,
-            target: c
-        })
-    );
-    assert!(ecs.get::<Foreign<&Threat>>(b)?.is_none());
+    let r = t.find(c).unwrap();
+    t.target[r] = c;
+    assert_eq!(ecs.table::<Threat>().target(c), Some(c));
+    assert_eq!(ecs.get::<Table<&Threat>>(b)?.level(b), None);
 
     Ok(())
 }

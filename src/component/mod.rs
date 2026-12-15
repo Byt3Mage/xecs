@@ -5,8 +5,8 @@ use crate::{
     archetypes::ArchetypeId,
     macros::declare_id,
     memory::RowLayout,
-    repr::{Conversion, Repr},
     type_meta::{HasMeta, TypeMeta},
+    types::DataType,
     utils::{KeySlot, StaticKey, Statics, str_eq},
 };
 
@@ -22,12 +22,12 @@ pub struct ComponentKey {
     aliases: &'static [&'static str],
     meta: &'static TypeMeta,
     shape: &'static Shape,
-    conversion: Option<Conversion>,
+    managed: bool,
 }
 
 impl ComponentKey {
     #[inline]
-    pub const fn new<R: Repr>(
+    pub const fn new<D: DataType>(
         slot: &'static KeySlot,
         path: &'static str,
         aliases: &'static [&'static str],
@@ -36,9 +36,21 @@ impl ComponentKey {
             slot,
             path,
             aliases,
-            meta: <R::Value as HasMeta>::META,
-            shape: R::SHAPE,
-            conversion: Conversion::of::<R>(),
+            meta: <D::Data as HasMeta>::META,
+            shape: D::SHAPE,
+            managed: false,
+        }
+    }
+
+    #[inline]
+    pub const fn new_managed<D: DataType>(
+        slot: &'static KeySlot,
+        path: &'static str,
+        aliases: &'static [&'static str],
+    ) -> Self {
+        Self {
+            managed: true,
+            ..Self::new::<D>(slot, path, aliases)
         }
     }
 
@@ -91,17 +103,23 @@ impl ComponentKey {
         self.shape
     }
 
-    /// Column values are their own repr.
+    /// Whether the component belongs to a relation, and only relating writes
+    /// it.
     #[inline(always)]
-    pub const fn is_identity(&self) -> bool {
-        self.conversion.is_none()
+    pub const fn is_managed(&self) -> bool {
+        self.managed
     }
 
-    /// How column values convert to and from the repr, or `None` when they
-    /// are their own repr.
-    #[inline(always)]
-    pub const fn conversion(&self) -> Option<Conversion> {
-        self.conversion
+    /// The path of the first component in `keys` that belongs to a relation.
+    pub const fn find_managed(keys: &[&'static ComponentKey]) -> Option<&'static str> {
+        let mut i = 0;
+        while i < keys.len() {
+            if keys[i].managed {
+                return Some(keys[i].path);
+            }
+            i += 1;
+        }
+        None
     }
 
     /// The path of the first component that occurs more than once in `keys`.
@@ -169,15 +187,15 @@ pub fn find_static(name: &str) -> Option<ComponentId> {
     statics().find(name).and_then(ComponentId::from_raw)
 }
 
-/// A component declared with `schema!`, named by its own type.
+//// A component declared with `schema!`, named by its own type.
 ///
 /// # Safety
-/// `KEY` was built by `ComponentKey::new::<Self::Repr>`.
+/// `KEY` was built by `ComponentKey::new::<D>` or
+/// `ComponentKey::new_managed::<D>`, for a data type `D` whose `Data` is
+/// `Self::Data`.
 pub unsafe trait Component: Copy + 'static {
-    /// How the component is stored in archetypes.
+    /// The values the component stores.
     type Data: HasMeta;
-    /// How `Data` is moved as bytes.
-    type Repr: Repr<Value = Self::Data>;
     #[doc(hidden)]
     const KEY: &'static ComponentKey;
 }
@@ -214,27 +232,15 @@ impl ComponentDesc {
     }
 }
 
-/// Whether `name` is one or more identifiers joined by `::`, the form
-/// `schema!` gives static component names.
-pub(crate) fn is_valid_name(name: &str) -> bool {
-    name.split("::").all(|segment| {
-        let mut chars = segment.chars();
-        chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || (c == '_'))
-            && chars.all(|c| c.is_ascii_alphanumeric() || (c == '_'))
-    })
-}
-
 pub struct ComponentInfo {
     /// The component's name.
     pub name: Cow<'static, str>,
     /// The column layout, or `None` for a tag, which has no column.
     pub row: Option<RowLayout>,
-    /// The layout of the component's repr.
+    /// The layout of the component's data.
     pub shape: &'static Shape,
-    /// Column values are their own repr, laid out as `shape` describes.
-    pub conversion: Option<Conversion>,
+    /// The component belongs to a relation, and only relating writes it.
+    pub managed: bool,
     /// Every archetype whose signature holds the component, ascending.
     pub archetypes: Vec<ArchetypeId>,
 }
@@ -246,7 +252,7 @@ impl ComponentInfo {
             name: Cow::Borrowed(key.path),
             row: RowLayout::new(key.meta.layout),
             shape: key.shape,
-            conversion: key.conversion(),
+            managed: key.managed,
             archetypes: vec![],
         }
     }
@@ -257,8 +263,8 @@ impl ComponentInfo {
             name: Cow::Owned(name.into()),
             row: RowLayout::new(shape.layout()),
             shape,
-            conversion: None,
             archetypes: vec![],
+            managed: false,
         }
     }
 

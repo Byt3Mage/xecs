@@ -1,18 +1,81 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{
-    Data, DataEnum, DataStruct, DeriveInput, Error, Expr, Ident, Index, Meta, Result, Token, Type, WhereClause,
-    punctuated::Punctuated, spanned::Spanned,
+    Data, DataEnum, DataStruct, DeriveInput, Error, Expr, Ident, Index, Meta, Result, Token, Type,
+    WhereClause, punctuated::Punctuated, spanned::Spanned,
 };
 
 /// Expands `#[derive(Native)]` for a struct, or for an enum with a primitive
-/// representation.
+/// representation, registering the type under `#[native(path = a::b::C)]`
+/// when given.
 pub fn derive(input: &DeriveInput) -> Result<TokenStream> {
-    match &input.data {
-        Data::Struct(data) => derive_struct(input, data),
-        Data::Enum(data) => derive_enum(input, data),
-        Data::Union(_) => Err(Error::new(input.span(), "xecs: `Native` cannot be derived for unions")),
+    let native = match &input.data {
+        Data::Struct(data) => derive_struct(input, data)?,
+        Data::Enum(data) => derive_enum(input, data)?,
+        Data::Union(_) => {
+            return Err(Error::new(
+                input.span(),
+                "xecs: `Native` cannot be derived for unions",
+            ));
+        }
+    };
+    let key = match type_path(input)? {
+        Some(path) => register(input, &path)?,
+        None => quote!(),
+    };
+    Ok(quote!(#native #key))
+}
+
+/// The path named by `#[native(path = a::b::C)]` on the type, if any.
+fn type_path(input: &DeriveInput) -> Result<Option<syn::Path>> {
+    let mut path = None;
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("native")) {
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("path") {
+                return Err(meta.error("xecs: expected `path = name::space::Name`"));
+            }
+            if path.is_some() {
+                return Err(meta.error("xecs: `path` is given more than once"));
+            }
+            path = Some(meta.value()?.parse()?);
+            Ok(())
+        })?;
     }
+    Ok(path)
+}
+
+/// Registers the type in `TYPE_KEYS` under `path`.
+fn register(input: &DeriveInput, path: &syn::Path) -> Result<TokenStream> {
+    if !input.generics.params.is_empty() {
+        return Err(Error::new(
+            input.generics.span(),
+            "xecs: a type registered under a path cannot be generic",
+        ));
+    }
+    if path.leading_colon.is_some() || path.segments.iter().any(|s| !s.arguments.is_none()) {
+        return Err(Error::new(
+            path.span(),
+            "xecs: expected a path such as `name::space::Name`",
+        ));
+    }
+
+    let name = &input.ident;
+    let path = path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::");
+    Ok(quote! {
+        const _: () = {
+            static SLOT: ::xecs::KeySlot = ::xecs::KeySlot::new();
+            static KEY: ::xecs::TypeKey =
+                ::xecs::TypeKey::new(&SLOT, #path, <#name as ::xecs::Native>::SHAPE);
+            #[::xecs::__linkme::distributed_slice(::xecs::TYPE_KEYS)]
+            #[linkme(crate = ::xecs::__linkme)]
+            static ENTRY: &'static ::xecs::TypeKey = &KEY;
+        };
+    })
 }
 
 /// One shape field per Rust field, at the offset `offset_of!` reports.
@@ -25,8 +88,8 @@ fn derive_struct(input: &DeriveInput, data: &DataStruct) -> Result<TokenStream> 
     }
 
     let name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let mut where_clause = where_clause.cloned().unwrap_or_else(|| syn::parse_quote!(where));
+    let (impl_generics, ty_generics, _) = input.generics.split_for_impl();
+    let mut bounds = Bounds::new(&input.generics);
 
     let fields = data
         .fields
@@ -35,14 +98,21 @@ fn derive_struct(input: &DeriveInput, data: &DataStruct) -> Result<TokenStream> 
         .map(|(i, field)| {
             let label = field_label(field, i);
             let member = field_member(field, i);
-            let shape = field_shape(field, &mut where_clause)?;
+            let shape = bounds.field_shape(field)?;
             Ok(quote! {
                 ::xecs::shape::Field::new(#label, ::core::mem::offset_of!(Self, #member), #shape)
             })
         })
         .collect::<Result<Vec<_>>>()?;
 
+    let Bounds {
+        where_clause,
+        checks,
+        ..
+    } = bounds;
     Ok(quote! {
+        #(#checks)*
+
         // SAFETY: every field is listed at the offset `offset_of!` reports,
         // with its own shape, so uncovered bytes are padding. The struct's
         // validity is its fields' validity.
@@ -81,7 +151,7 @@ fn derive_enum(input: &DeriveInput, data: &DataEnum) -> Result<TokenStream> {
     let name = &input.ident;
     let generics = &input.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    let mut impl_where = where_clause.cloned().unwrap_or_else(|| syn::parse_quote!(where));
+    let mut bounds = Bounds::new(generics);
     let phantom = quote!(::core::marker::PhantomData<fn() -> #name #ty_generics>);
     let tag = format_ident!("{}", int.to_uppercase());
     let int = Ident::new(&int, Span::call_site());
@@ -124,7 +194,7 @@ fn derive_enum(input: &DeriveInput, data: &DataEnum) -> Result<TokenStream> {
             .map(|(i, field)| {
                 let label = field_label(field, i);
                 let index = Index::from(first + i);
-                let shape = field_shape(field, &mut impl_where)?;
+                let shape = bounds.field_shape(field)?;
                 let offset = if repr.c {
                     quote! {
                         ::core::mem::offset_of!(__XecsMirror #ty_generics, payload)
@@ -162,7 +232,14 @@ fn derive_enum(input: &DeriveInput, data: &DataEnum) -> Result<TokenStream> {
         }
     };
 
+    let Bounds {
+        where_clause: impl_where,
+        checks,
+        ..
+    } = bounds;
     Ok(quote! {
+        #(#checks)*
+
         const _: () = {
             #(#mirrors)*
             #layout
@@ -184,23 +261,60 @@ fn derive_enum(input: &DeriveInput, data: &DataEnum) -> Result<TokenStream> {
     })
 }
 
-/// The shape of `field`'s type: from `#[native(with = D)]` when given,
-/// otherwise from the type's own `Native` impl. Adds the bound that makes
-/// it available to `where_clause`.
-fn field_shape(field: &syn::Field, where_clause: &mut WhereClause) -> Result<TokenStream> {
-    let ty = &field.ty;
-    Ok(match describer(field)? {
-        Some(with) => {
-            where_clause
-                .predicates
-                .push(syn::parse_quote!(#with: ::xecs::shape::Describes<Target = #ty>));
-            quote!(<#with as ::xecs::shape::Describes>::SHAPE)
+/// Where a derive's fields get their shapes from, and what proves them.
+struct Bounds {
+    /// Whether the type is generic. A generic type's fields are proved by
+    /// bounds on the impl; a concrete type's by checks beside it, since a
+    /// bound on a concrete impl that names a projection of itself, as a field
+    /// of type `<D as DataType>::Data` does, cannot be evaluated.
+    generic: bool,
+    where_clause: WhereClause,
+    checks: Vec<TokenStream>,
+}
+
+impl Bounds {
+    fn new(generics: &syn::Generics) -> Self {
+        Self {
+            generic: !generics.params.is_empty(),
+            where_clause: generics
+                .where_clause
+                .clone()
+                .unwrap_or_else(|| syn::parse_quote!(where)),
+            checks: Vec::new(),
         }
-        None => {
-            where_clause.predicates.push(syn::parse_quote!(#ty: ::xecs::Native));
-            quote!(<#ty as ::xecs::Native>::SHAPE)
-        }
-    })
+    }
+
+    /// The shape of `field`'s type: from the data type named by
+    /// `#[native(with = D)]` when given, otherwise from the type's own
+    /// `Native` impl.
+    fn field_shape(&mut self, field: &syn::Field) -> Result<TokenStream> {
+        let ty = &field.ty;
+        Ok(match data_type(field)? {
+            Some(with) => {
+                if self.generic {
+                    self.where_clause
+                        .predicates
+                        .push(syn::parse_quote!(#with: ::xecs::DataType<Data = #ty>));
+                } else {
+                    self.checks.push(quote! {
+                        const _: fn() = || {
+                            fn same<D: ::xecs::DataType<Data = T>, T>() {}
+                            same::<#with, #ty>();
+                        };
+                    });
+                }
+                quote!(<#with as ::xecs::DataType>::SHAPE)
+            }
+            None => {
+                if self.generic {
+                    self.where_clause
+                        .predicates
+                        .push(syn::parse_quote!(#ty: ::xecs::Native));
+                }
+                quote!(<#ty as ::xecs::Native>::SHAPE)
+            }
+        })
+    }
 }
 
 /// The field's name, or its index for tuple fields.
@@ -222,13 +336,13 @@ fn field_member(field: &syn::Field, index: usize) -> TokenStream {
     }
 }
 
-/// The describer named by `#[native(with = D)]` on `field`, if any.
-fn describer(field: &syn::Field) -> Result<Option<Type>> {
+/// The data type named by `#[native(with = D)]` on `field`, if any.
+fn data_type(field: &syn::Field) -> Result<Option<Type>> {
     let mut with = None;
     for attr in field.attrs.iter().filter(|a| a.path().is_ident("native")) {
         attr.parse_nested_meta(|meta| {
             if !meta.path.is_ident("with") {
-                return Err(meta.error("xecs: expected `with = Describer`"));
+                return Err(meta.error("xecs: expected `with = DataType`"));
             }
             if with.is_some() {
                 return Err(meta.error("xecs: `with` is given more than once"));
@@ -249,7 +363,11 @@ struct Repr {
 }
 
 fn repr(input: &DeriveInput) -> Result<Repr> {
-    let mut repr = Repr { c: false, packed: false, int: None };
+    let mut repr = Repr {
+        c: false,
+        packed: false,
+        int: None,
+    };
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("repr")) {
         let items = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
         for item in &items {
@@ -258,7 +376,10 @@ fn repr(input: &DeriveInput) -> Result<Repr> {
                 repr.c = true;
             } else if path.is_ident("packed") {
                 repr.packed = true;
-            } else if let Some(int) = ["u8", "u16", "u32", "u64"].into_iter().find(|t| path.is_ident(t)) {
+            } else if let Some(int) = ["u8", "u16", "u32", "u64"]
+                .into_iter()
+                .find(|t| path.is_ident(t))
+            {
                 repr.int = Some(int.to_string());
             } else if ["i8", "i16", "i32", "i64", "i128", "u128", "isize", "usize"]
                 .into_iter()

@@ -28,6 +28,9 @@ bitflags::bitflags! {
         /// The id was put into a declared table since it was created. It
         /// may hold no row in any table.
         const IN_TABLES = 1;
+        /// The id was related, as a source or a target, since it was
+        /// created. It may have no edges.
+        const IN_RELATIONS = 2;
     }
 }
 
@@ -98,6 +101,12 @@ impl IdAllocator {
         let entry = &mut self.entries[id.index as usize];
         entry.archetype = Some(r.archetype);
         entry.row = r.row;
+    }
+
+    /// The live `id`'s flags.
+    #[inline]
+    pub(crate) fn flags(&self, id: Id) -> Result<EntryFlags, NotAlive> {
+        self.entry(id).map(|e| e.flags).ok_or(NotAlive(id))
     }
 
     /// Adds `flags` to the live `id`'s flags.

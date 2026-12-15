@@ -172,18 +172,21 @@ fn generic_enum_offsets_point_at_the_fields() {
     assert_eq!(read::<_, u64>(&value, &vs[1].fields[0]), 0xDEAD_BEEF);
 }
 
-xecs::describe! { Vec3Shape for glam::Vec3 { x: f32, y: f32, z: f32 } }
+xecs::bind! {
+    namespace test::native_enum;
+    Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
+}
 
 #[derive(Clone, Copy, Native)]
 #[repr(C, u8)]
 #[allow(dead_code)]
 enum Motion {
     Still,
-    Moving(#[native(with = Vec3Shape)] glam::Vec3),
+    Moving(#[native(with = Vec3)] glam::Vec3),
 }
 
 #[test]
-fn variant_fields_accept_describers() {
+fn variant_fields_accept_handles() {
     let (_, vs) = variants(Motion::SHAPE);
     let value = Motion::Moving(glam::Vec3::new(1.0, 2.0, 3.0));
     assert_eq!(

@@ -1,4 +1,5 @@
 pub mod access;
+pub mod combine;
 pub mod data;
 pub mod filter;
 
@@ -49,6 +50,16 @@ pub enum QueryGetError {
     NotAlive(#[from] NotAlive),
     #[error("id does not match the query")]
     NoMatch,
+}
+
+impl From<GetError> for QueryGetError {
+    #[inline]
+    fn from(e: GetError) -> Self {
+        match e {
+            GetError::NotAlive(e) => Self::NotAlive(e),
+            GetError::NoMatch => Self::NoMatch,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -169,11 +180,11 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     /// # Safety
     /// The caller holds the access `D` reports for `'w`, and this query was
     /// updated against `ecs`.
-    unsafe fn get_row<'w>(&self, ecs: &'w Ecs, id: Id) -> Result<D::Value<'w>, QueryGetError> {
+    unsafe fn get_row<'w>(&self, ecs: &'w Ecs, id: Id) -> Result<D::Value<'w>, GetError> {
         let r = ecs.ids.row(id)?;
         let idx = r.archetype.index();
         let Some(Some(slot)) = self.slots.get(idx) else {
-            return Err(QueryGetError::NoMatch);
+            return Err(GetError::NoMatch);
         };
         let (aid, state) = self.matched[*slot as usize];
         let archetype = &ecs.archetypes.list[aid];
@@ -184,14 +195,16 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
         Ok(unsafe { D::fetch_row(D::fetch(state, ecs, archetype), r.row as usize) })
     }
 
-    /// Calls `f` with the item of every matched row.
-    pub fn each<'w>(
+    /// Calls `f` with the item of every matched row. Each item lives for
+    /// one call.
+    pub fn each(
         &mut self,
-        ecs: &'w mut Ecs,
-        f: impl FnMut(D::Value<'w>),
+        ecs: &mut Ecs,
+        f: impl for<'r> FnMut(D::Value<'r>),
     ) -> Result<(), EcsMismatch> {
         self.update(ecs)?;
-        // SAFETY: `ecs` is borrowed uniquely for `'w`.
+        // SAFETY: `ecs` is borrowed uniquely, and each item is used only
+        // until the next is produced.
         unsafe { self.run(ecs, f) };
         Ok(())
     }
@@ -245,13 +258,13 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     {
         self.update(ecs)?;
         // SAFETY: `D` only reads, and the query was just updated.
-        unsafe { self.get_row(ecs, id) }
+        Ok(unsafe { self.get_row(ecs, id)? })
     }
 
     /// The value of `id`.
     pub fn get_mut<'w>(&mut self, ecs: &'w mut Ecs, id: Id) -> Result<D::Value<'w>, QueryGetError> {
         self.update(ecs)?;
         // SAFETY: `ecs` is borrowed uniquely for `'w`, and the query was just updated.
-        unsafe { self.get_row(ecs, id) }
+        Ok(unsafe { self.get_row(ecs, id)? })
     }
 }

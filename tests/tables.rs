@@ -1,8 +1,8 @@
 use std::{error::Error, num::NonZeroU32};
 
 use xecs::{
-    Ecs, Id, InvalidValue, Native, NewTableError, Shape, TableDef, TableError, insert, schema,
-    shape::Field,
+    Ecs, Id, InvalidValue, Native, NewTableError, Shape, TableDef, TableError, TableLayout, insert,
+    schema, shape::Field,
 };
 
 schema! {
@@ -19,6 +19,10 @@ schema! {
     pub table Cooldown { ticks: u32 }
 
     pub table Stunned;
+
+    #[derive(Debug, PartialEq)]
+    #[rows]
+    pub table Placed { x: f32, y: f32, shelf: u16 }
 }
 
 fn ids<const N: usize>(ecs: &mut Ecs) -> [Id; N] {
@@ -74,6 +78,7 @@ fn put_row_and_evict() -> Result<(), Box<dyn Error>> {
             target: a
         })
     );
+
     assert_eq!(*ecs.get::<&Amount>(a)?, 9.0);
 
     assert!(ecs.evict::<Threat>(a));
@@ -84,7 +89,7 @@ fn put_row_and_evict() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn columns_are_slices_named_by_field() -> Result<(), Box<dyn Error>> {
+fn columns_are_named_by_field_and_indexed_by_row() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
     let ids = ids::<3>(&mut ecs);
 
@@ -99,18 +104,104 @@ fn columns_are_slices_named_by_field() -> Result<(), Box<dyn Error>> {
     }
 
     let mut t = ecs.table_mut::<Threat>();
-    for (level, target) in t.cols.level.iter_mut().zip(t.cols.target.iter_mut()) {
+    for (level, target) in t.level.iter_mut().zip(t.target.iter_mut()) {
         *level += 10;
         *target = ids[2];
     }
-    let i = t.row(ids[1]).unwrap();
-    t.cols.level[i] = 99;
+    let r = t.find(ids[1]).unwrap();
+    t.level[r] = 99;
 
     let t = ecs.table::<Threat>();
-    assert_eq!(t.ids, &ids[..]);
-    assert_eq!(&*t.cols.level, &[10, 99, 12]);
-    assert!(t.cols.target.iter().all(|&id| id == ids[2]));
-    assert_eq!(t.row(ids[0]), Some(0));
+
+    assert_eq!(t.len(), 3);
+    assert_eq!(t.ids(), &ids[..]);
+    assert_eq!(&*t.level, &[10, 99, 12]);
+    assert!(t.target.iter().all(|&id| id == ids[2]));
+    assert_eq!(t.find(ids[0]), Some(0));
+    assert_eq!(t.level(ids[1]), Some(99));
+    assert_eq!(
+        t.row(ids[2]),
+        Some(Threat {
+            level: 12,
+            target: ids[2]
+        })
+    );
+    assert_eq!(
+        t.iter()
+            .map(|(id, row)| (id, row.level))
+            .collect::<Vec<_>>(),
+        [(ids[0], 10), (ids[1], 99), (ids[2], 12)]
+    );
+
+    let b = ecs.insert_empty()?;
+    let t = ecs.table::<Threat>();
+    assert_eq!(t.find(b), None);
+    assert_eq!(t.level(b), None);
+    assert_eq!(t.row(b), None);
+
+    Ok(())
+}
+
+#[test]
+fn row_tables_view_whole_rows() -> Result<(), Box<dyn Error>> {
+    let mut ecs = Ecs::new();
+    let ids = ids::<3>(&mut ecs);
+
+    for (i, &id) in ids.iter().enumerate() {
+        let f = i as f32;
+        ecs.put(
+            id,
+            Placed {
+                x: f,
+                y: -f,
+                shelf: i as u16,
+            },
+        )?;
+    }
+
+    let mut t = ecs.table_mut::<Placed>();
+    for (_, row) in t.iter_mut() {
+        row.x += 10.0;
+    }
+    let row = t.row_mut(ids[1]).unwrap();
+    row.shelf = 7;
+    row.y *= 2.0;
+    let r = t.find(ids[2]).unwrap();
+    t.rows[r].shelf = 9;
+
+    assert!(ecs.evict::<Placed>(ids[0]));
+
+    let t = ecs.table::<Placed>();
+    assert_eq!(t.len(), 2);
+    assert_eq!(t.ids(), &[ids[2], ids[1]]);
+    assert_eq!(
+        &*t.rows,
+        &[
+            Placed {
+                x: 12.0,
+                y: -2.0,
+                shelf: 9
+            },
+            Placed {
+                x: 11.0,
+                y: -2.0,
+                shelf: 7
+            }
+        ]
+    );
+    assert_eq!(t.row(ids[0]), None);
+    assert_eq!(t.row(ids[1]).map(|p| p.shelf), Some(7));
+    assert_eq!(
+        t.iter().map(|(id, p)| (id, p.shelf)).collect::<Vec<_>>(),
+        [(ids[2], 9), (ids[1], 7)]
+    );
+    assert_eq!(ecs.row::<Placed>(ids[2]).as_ref(), t.row(ids[2]));
+
+    let placed = Placed::KEY.id();
+    let mut out = vec![0; Placed::SHAPE.size()];
+    assert!(ecs.read_bytes(placed, ids[1], &mut out)?);
+    ecs.put_bytes(placed, ids[0], &out)?;
+    assert_eq!(ecs.row::<Placed>(ids[0]), ecs.row::<Placed>(ids[1]));
 
     Ok(())
 }
@@ -129,7 +220,7 @@ fn eviction_keeps_other_rows_intact() -> Result<(), Box<dyn Error>> {
 
     assert_eq!(ecs.row::<Cooldown>(ids[0]), Some(Cooldown { ticks: 0 }));
     assert_eq!(ecs.row::<Cooldown>(ids[2]), Some(Cooldown { ticks: 2 }));
-    assert_eq!(ecs.table::<Cooldown>().ids.len(), 2);
+    assert_eq!(ecs.table::<Cooldown>().len(), 2);
 
     Ok(())
 }
@@ -143,7 +234,7 @@ fn tables_without_fields_record_membership() -> Result<(), Box<dyn Error>> {
     ecs.put(a, Stunned)?;
     assert!(ecs.row::<Stunned>(a).is_some());
     assert!(ecs.row::<Stunned>(b).is_none());
-    assert_eq!(ecs.table::<Stunned>().ids, &[a]);
+    assert_eq!(ecs.table::<Stunned>().ids(), &[a]);
     assert!(ecs.evict::<Stunned>(a));
 
     Ok(())
@@ -277,27 +368,32 @@ struct Pool {
 #[test]
 fn runtime_tables_hold_rows() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
-    let pool = ecs.new_table("test::tables::Pool", Pool::SHAPE)?;
-    assert_eq!(ecs.find_table("test::tables::Pool"), Some(pool));
+    for (name, layout) in [
+        ("test::tables::Pool", TableLayout::Columns),
+        ("test::tables::PoolRows", TableLayout::Rows),
+    ] {
+        let pool = ecs.new_table(name, Pool::SHAPE, layout)?;
+        assert_eq!(ecs.find_table(name), Some(pool));
 
-    let a = ecs.insert_empty()?;
-    let mut row = vec![0; Pool::SHAPE.size()];
-    row[std::mem::offset_of!(Pool, mana)..][..4].copy_from_slice(&7u32.to_ne_bytes());
-    row[std::mem::offset_of!(Pool, alive)] = 1;
-    ecs.put_bytes(pool, a, &row)?;
+        let a = ecs.insert_empty()?;
+        let mut row = vec![0; Pool::SHAPE.size()];
+        row[std::mem::offset_of!(Pool, mana)..][..4].copy_from_slice(&7u32.to_ne_bytes());
+        row[std::mem::offset_of!(Pool, alive)] = 1;
+        ecs.put_bytes(pool, a, &row)?;
 
-    let mut out = vec![0; Pool::SHAPE.size()];
-    assert!(ecs.read_bytes(pool, a, &mut out)?);
-    assert_eq!(out, row);
+        let mut out = vec![0; Pool::SHAPE.size()];
+        assert!(ecs.read_bytes(pool, a, &mut out)?);
+        assert_eq!(out, row);
 
-    row[std::mem::offset_of!(Pool, alive)] = 2;
-    assert!(matches!(
-        ecs.put_bytes(pool, a, &row),
-        Err(TableError::Invalid(_))
-    ));
+        row[std::mem::offset_of!(Pool, alive)] = 2;
+        assert!(matches!(
+            ecs.put_bytes(pool, a, &row),
+            Err(TableError::Invalid(_))
+        ));
 
-    ecs.delete(a)?;
-    assert!(!ecs.read_bytes(pool, a, &mut out)?);
+        ecs.delete(a)?;
+        assert!(!ecs.read_bytes(pool, a, &mut out)?);
+    }
 
     Ok(())
 }
@@ -314,23 +410,25 @@ fn runtime_tables_are_checked() {
     let mut ecs = Ecs::new();
 
     assert!(matches!(
-        ecs.new_table("test::tables::Threat", Pool::SHAPE),
+        ecs.new_table("test::tables::Threat", Pool::SHAPE, TableLayout::Columns),
         Err(NewTableError::NameTaken(..))
     ));
     assert!(matches!(
-        ecs.new_table("not a name", Pool::SHAPE),
+        ecs.new_table("not a name", Pool::SHAPE, TableLayout::Columns),
         Err(NewTableError::InvalidName(_))
     ));
     assert!(matches!(
-        ecs.new_table("test::tables::Num", u32::SHAPE),
+        ecs.new_table("test::tables::Num", u32::SHAPE, TableLayout::Columns),
         Err(NewTableError::NotAStructure)
     ));
     assert!(matches!(
-        ecs.new_table("test::tables::Zero", &ZERO_FIELD),
+        ecs.new_table("test::tables::Zero", &ZERO_FIELD, TableLayout::Rows),
         Err(NewTableError::ZeroSizedField("unit"))
     ));
 
-    let only_here = ecs.new_table("test::tables::Here", Pool::SHAPE).unwrap();
+    let only_here = ecs
+        .new_table("test::tables::Here", Pool::SHAPE, TableLayout::Columns)
+        .unwrap();
     let other = Ecs::new();
     let mut out = vec![0; Pool::SHAPE.size()];
     assert!(matches!(

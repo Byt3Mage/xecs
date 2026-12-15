@@ -1,10 +1,10 @@
 use crate::Native;
 
-/// An optional value with a fully defined layout: a `u8` tag, `0` for `None` and
+//// An optional value with a fully defined layout: a `u8` tag, `0` for `None` and
 /// `1` for `Some`, followed by the value.
 ///
-/// Used as the repr of `Option<T>` (which has no defined layout), e.g.,
-/// `component Target: Option<Id> => Opt<Id>;`.
+/// Stands in for `Option<T>`, which has no defined layout, as in
+/// `component Target: Opt<Id>;`. Converts to and from `Option<T>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Native)]
 #[repr(C, u8)]
 pub enum Opt<T> {

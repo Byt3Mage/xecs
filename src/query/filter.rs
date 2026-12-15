@@ -1,9 +1,15 @@
 use std::marker::PhantomData;
 
-use crate::{ComponentTuple, archetype::Archetype};
+use crate::{ComponentTuple, archetype::Archetype, query::access::Match};
 
-/// A condition on an archetype's signature, checked once when the archetype is matched.
+/// A condition on an archetype's signature, checked once when the archetype
+/// is matched.
+///
+/// `MATCH` holds for every archetype `matches` accepts.
 pub trait QueryFilter: 'static {
+    /// What the archetypes the filter accepts hold.
+    const MATCH: Match = Match::Any;
+
     fn matches(archetype: &Archetype) -> bool;
 }
 
@@ -18,6 +24,8 @@ impl QueryFilter for () {
 pub struct With<S: ComponentTuple>(PhantomData<fn() -> S>);
 
 impl<S: ComponentTuple> QueryFilter for With<S> {
+    const MATCH: Match = Match::Has(S::KEYS);
+
     #[inline]
     fn matches(archetype: &Archetype) -> bool {
         S::KEYS.iter().all(|k| archetype.sig.has_id(&k.id()))
@@ -28,6 +36,8 @@ impl<S: ComponentTuple> QueryFilter for With<S> {
 pub struct Without<S: ComponentTuple>(PhantomData<fn() -> S>);
 
 impl<S: ComponentTuple> QueryFilter for Without<S> {
+    const MATCH: Match = Match::Lacks(S::KEYS);
+
     #[inline]
     fn matches(archetype: &Archetype) -> bool {
         !S::KEYS.iter().any(|k| archetype.sig.has_id(&k.id()))
@@ -37,6 +47,8 @@ impl<S: ComponentTuple> QueryFilter for Without<S> {
 macro_rules! impl_tuple {
     ($($F:ident),+) => {
         impl<$($F: QueryFilter),+> QueryFilter for ($($F,)+) {
+            const MATCH: Match = Match::All(&[$($F::MATCH),+]);
+
             #[inline]
             fn matches(archetype: &Archetype) -> bool {
                 true $(&& $F::matches(archetype))+

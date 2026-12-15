@@ -9,9 +9,9 @@ use hashbrown::HashTable;
 
 use crate::{
     Component, ComponentKey, HasMeta,
-    archetype::TableData,
     component::{ComponentId, registry::Components, signature::Signature, static_components},
     macros::declare_id,
+    memory::TableData,
     row::RowSource,
     utils::KeySlot,
 };
@@ -251,16 +251,18 @@ pub trait ComponentTuple: 'static {
 }
 
 /// Fails compilation of every instantiation where `T` names a component
-/// more than once, reporting its path.
+/// more than once, or names a relation's component, reporting its path.
 #[inline(always)]
-pub(crate) const fn assert_distinct<T: ComponentTuple>() {
+pub(crate) const fn assert_writable<T: ComponentTuple>() {
     const {
         if let Some(path) = ComponentKey::find_repeated(T::KEYS) {
             panic!("{}", path);
         }
+        if let Some(path) = ComponentKey::find_managed(T::KEYS) {
+            panic!("{}", path);
+        }
     }
 }
-
 /// Writes `value` to column `writes[*next]` at `row` and advances `next`,
 /// unless `K` is a tag.
 ///

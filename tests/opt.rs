@@ -8,7 +8,7 @@ use xecs::{
 schema! {
     namespace test::opt;
 
-    component Target: Option<Id> => Opt<Id>;
+    component Target: Opt<Id>;
     component Charge: Opt<f32>;
 }
 
@@ -46,21 +46,20 @@ fn tag_is_zero_for_none_and_one_for_some() {
 }
 
 #[test]
-fn option_components_use_opt_as_repr() {
-    assert!(!Target::KEY.is_identity());
+fn opt_components_use_its_shape() {
     assert!(std::ptr::eq(Target::KEY.shape(), Opt::<Id>::SHAPE));
-    assert!(Charge::KEY.is_identity());
+    assert!(std::ptr::eq(Charge::KEY.shape(), Opt::<f32>::SHAPE));
 }
 
 #[test]
-fn option_components_store_options() -> Result<(), Box<dyn Error>> {
+fn opt_components_store_options() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
-    let a = insert!(ecs, {Target: Some(id(4)), Charge: Opt::Some(0.5)})?;
-    let b = insert!(ecs, {Target: None, Charge: Opt::None})?;
+    let a = insert!(ecs, {Target: Some(id(4)).into(), Charge: Opt::Some(0.5)})?;
+    let b = insert!(ecs, {Target: None.into(), Charge: Opt::None})?;
 
-    assert_eq!(*ecs.get::<&Target>(a)?, Some(id(4)));
+    assert_eq!(ecs.get::<&Target>(a)?.get(), Some(id(4)));
     assert_eq!(*ecs.get::<&Charge>(a)?, Opt::Some(0.5));
-    assert_eq!(*ecs.get::<&Target>(b)?, None);
+    assert_eq!(ecs.get::<&Target>(b)?.get(), None);
     assert_eq!(*ecs.get::<&Charge>(b)?, Opt::None);
 
     Ok(())

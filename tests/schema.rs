@@ -1,45 +1,37 @@
 use std::error::Error;
 
-use xecs::{Component, Ecs, Native, Tag, describe, insert, schema, shape::Describes};
+use xecs::{Component, DataType, Ecs, Native, Tag, bind, insert, schema};
 
-describe! { pub Vec3Shape for glam::Vec3 { x: f32, y: f32, z: f32 } }
+bind! {
+    namespace test::schema;
+
+    pub Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
+}
 
 schema! {
     namespace test::schema;
 
     pub component Health: f32;
-    pub component Velocity: glam::Vec3 as Vec3Shape;
-    pub component Facing: glam::Vec3A => [f32; 3];
+    pub component Velocity: Vec3;
     pub component Player;
 }
 
 #[test]
-fn native_data_is_identity() {
+fn native_data_uses_its_shape() {
     let key = Health::KEY;
-    assert!(key.is_identity());
-    assert!(std::ptr::eq(key.shape(), f32::SHAPE));
+    assert!(std::ptr::eq(key.shape(), <f32 as Native>::SHAPE));
 }
 
 #[test]
-fn described_data_is_identity() {
+fn bound_data_uses_the_handle_shape() {
     let key = Velocity::KEY;
-    assert!(key.is_identity());
-    assert!(std::ptr::eq(key.shape(), Vec3Shape::SHAPE));
-}
-
-#[test]
-fn converted_data_uses_repr_shape() {
-    let key = Facing::KEY;
-    assert!(!key.is_identity());
-    assert!(std::ptr::eq(key.shape(), <[f32; 3]>::SHAPE));
-    assert_eq!(key.meta().layout, std::alloc::Layout::new::<glam::Vec3A>());
+    assert!(std::ptr::eq(key.shape(), Vec3::SHAPE));
+    assert_eq!(key.meta().layout, std::alloc::Layout::new::<glam::Vec3>());
 }
 
 #[test]
 fn tags_have_an_empty_shape() {
-    let key = Player::KEY;
-    assert!(key.is_identity());
-    assert_eq!(key.shape().size(), 0);
+    assert_eq!(Player::KEY.shape().size(), 0);
 }
 
 #[test]
@@ -56,12 +48,10 @@ fn foreign_data_is_stored_directly() -> Result<(), Box<dyn Error>> {
     let a = insert!(ecs, {
         Health: 10.0,
         Velocity: glam::Vec3::new(1.0, 2.0, 3.0),
-        Facing: glam::Vec3A::X,
         Player,
     })?;
 
     assert_eq!(*ecs.get::<&Velocity>(a)?, glam::Vec3::new(1.0, 2.0, 3.0));
-    assert_eq!(*ecs.get::<&Facing>(a)?, glam::Vec3A::X);
 
     ecs.get_mut::<&mut Velocity>(a)?.y += 1.0;
     assert_eq!(ecs.get::<&Velocity>(a)?.y, 3.0);

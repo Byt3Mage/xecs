@@ -3,6 +3,8 @@ use std::{
     ptr::NonNull,
 };
 
+use crate::Id;
+
 /// The layout would exceed `isize::MAX` bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
 #[error("layout size overflows isize")]
@@ -206,5 +208,180 @@ impl RawBlock {
     #[inline]
     pub(crate) unsafe fn swap_remove(&mut self, stride: usize, at: u32, last: u32) {
         unsafe { self.shift(stride, last, at, 1) };
+    }
+}
+
+pub(crate) struct Column {
+    pub(crate) data: RawBlock,
+    pub(crate) layout: RowLayout,
+}
+
+// SAFETY: a column uniquely owns its allocation, and holds only values of
+// `HasMeta` types, which are `Send` and `Sync`, or values laid out by a runtime
+// `Shape`, which are plain numbers and ids.
+unsafe impl Send for Column {}
+// SAFETY: as above; shared access only reads the values.
+unsafe impl Sync for Column {}
+
+impl Column {
+    pub(crate) fn new(layout: RowLayout) -> Self {
+        Self {
+            data: layout.new_block(),
+            layout,
+        }
+    }
+
+    /// The value slot at `row`.
+    ///
+    /// # Safety
+    /// `row` is within capacity.
+    #[inline(always)]
+    pub(crate) unsafe fn row(&self, row: u32) -> NonNull<u8> {
+        unsafe { self.data.row(self.layout.size(), row) }
+    }
+
+    /// Release the allocation.
+    ///
+    /// # Safety
+    /// `cap` is the column's current capacity.
+    #[inline(always)]
+    unsafe fn dealloc(&mut self, cap: u32) {
+        unsafe { self.data.dealloc(self.layout, cap) };
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn grow(&mut self, old_cap: u32, new_cap: u32) {
+        unsafe { self.data.grow(self.layout, old_cap, new_cap) };
+    }
+}
+
+/// Rows of ids with one column per stored component.
+pub struct TableData {
+    pub(crate) ids: Vec<Id>,
+    pub(crate) columns: Box<[Column]>,
+}
+
+impl TableData {
+    pub(crate) fn new(columns: Box<[Column]>) -> Self {
+        Self {
+            ids: vec![],
+            columns,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn ids(&self) -> &[Id] {
+        &self.ids
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> u32 {
+        self.ids.len() as u32
+    }
+
+    #[inline(always)]
+    pub(crate) fn num_cols(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Borrow a column by index.
+    #[inline(always)]
+    pub(crate) fn column(&self, col: u32) -> &Column {
+        &self.columns[col as usize]
+    }
+
+    /// The values of column `col`.
+    ///
+    /// # Safety
+    /// Column `col` stores `T`.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn slice<T>(&self, col: usize) -> &[T] {
+        // SAFETY: the column holds `len` initialized values of `T`.
+        unsafe {
+            std::slice::from_raw_parts(self.columns[col].data.ptr().cast().as_ptr(), self.ids.len())
+        }
+    }
+
+    /// The values of column `col`, writable.
+    ///
+    /// # Safety
+    /// Column `col` stores `T`, and nothing else accesses it while the
+    /// result lives.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice_mut<T>(&self, col: usize) -> &mut [T] {
+        // SAFETY: the column holds `len` initialized values of `T`, and the
+        // caller guarantees exclusive access.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.columns[col].data.ptr().cast().as_ptr(),
+                self.ids.len(),
+            )
+        }
+    }
+
+    /// Ensure all columns have capacity for at least `additional` more rows.
+    /// Column capacity always equals `ids.capacity()`.
+    #[inline(always)]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        let old = self.ids.capacity() as u32;
+        self.ids.reserve(additional);
+        let new = self.ids.capacity() as u32;
+
+        if new > old {
+            // SAFETY: new > old, and old is the current capacity.
+            self.columns
+                .iter_mut()
+                .for_each(|c| unsafe { c.grow(old, new) });
+        }
+    }
+
+    /// Append a row slot for `id`. Columns are uninitialized at the new row.
+    ///
+    /// Returns the new row index.
+    ///
+    /// # Safety
+    /// - The archetype has capacity for one more row (see [`reserve`](Self::reserve)).
+    /// - Caller must initialize every column at the returned row before any read.
+    pub(crate) unsafe fn push_row(&mut self, id: Id) -> u32 {
+        let row = self.len();
+        self.ids.push(id);
+        row
+    }
+
+    /// Swap-remove `row`: the last row's values are copied into it and the
+    /// archetype shrinks by one.
+    ///
+    /// Returns the id moved into `row`, if any.
+    ///
+    /// # Panics
+    /// Panics if `row` is out of bounds.
+    pub(crate) fn swap_remove_row(&mut self, row: u32) -> Option<Id> {
+        let _ = self.ids.swap_remove(row as usize);
+        let last = self.len();
+
+        if row == last {
+            return None;
+        }
+
+        for col in self.columns.iter_mut() {
+            // SAFETY: `row < last`, and `last` was the final initialized row,
+            // so both are within capacity.
+            unsafe { col.data.swap_remove(col.layout.size(), row, last) };
+        }
+
+        Some(self.ids[row as usize])
+    }
+}
+
+impl Drop for TableData {
+    fn drop(&mut self) {
+        let cap = self.ids.capacity() as u32;
+        // SAFETY: `cap` is every column's capacity.
+        self.columns
+            .iter_mut()
+            .for_each(|c| unsafe { c.dealloc(cap) });
     }
 }
