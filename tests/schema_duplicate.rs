@@ -1,4 +1,4 @@
-use xecs::{Component, schema};
+use xecs::{Ecs, schema};
 
 mod a {
     xecs::schema! {
@@ -15,8 +15,9 @@ schema! {
 }
 
 #[test]
-#[should_panic(expected = "duplicate component name `test::duplicate::Health`")]
+#[should_panic(
+    expected = "static component `test::duplicate::Health`: `test::duplicate::Health` is already component"
+)]
 fn duplicate_names_are_rejected_at_boot() {
-    let _ = Health::KEY.id();
-    let _ = a::Health::KEY.id();
+    let _ = Ecs::new();
 }

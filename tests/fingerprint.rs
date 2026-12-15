@@ -1,4 +1,4 @@
-use xecs::{Id, Native, Opt, Shape, shape::Field};
+use xecs::{Ecs, Id, Native, Opt, Shape, shape::Field};
 
 #[derive(Clone, Copy, Native)]
 #[repr(C)]
@@ -60,6 +60,13 @@ enum Rearmed {
     Working(u8, u32),
 }
 
+/// Whether `a` and `b` intern to the same shape.
+fn same(a: &'static Shape, b: &'static Shape) -> bool {
+    let mut ecs = Ecs::new();
+    let types = ecs.types_mut();
+    types.intern(a) == types.intern(b)
+}
+
 #[test]
 fn fingerprints_are_pinned() {
     let pinned = [
@@ -80,7 +87,7 @@ fn field_order_changes_layout_not_schema() {
     let (ab, ba) = (Ab::SHAPE.fingerprint(), Ba::SHAPE.fingerprint());
     assert_eq!(ab.logical, ba.logical);
     assert_ne!(ab.physical, ba.physical);
-    assert!(!Ab::SHAPE.physically_eq(Ba::SHAPE));
+    assert!(!same(Ab::SHAPE, Ba::SHAPE));
 }
 
 #[test]
@@ -132,7 +139,7 @@ fn tag_values_and_layout_are_physical() {
     for other in [Renumbered::SHAPE, Relaid::SHAPE] {
         assert_eq!(before.logical, other.fingerprint().logical);
         assert_ne!(before.physical, other.fingerprint().physical);
-        assert!(!Before::SHAPE.physically_eq(other));
+        assert!(!same(Before::SHAPE, other));
     }
 }
 
@@ -158,7 +165,7 @@ fn fingerprints_follow_layout_not_attributes() {
         PrimSingle::SHAPE.fingerprint(),
         CSingle::SHAPE.fingerprint()
     );
-    assert!(PrimSingle::SHAPE.physically_eq(CSingle::SHAPE));
+    assert!(same(PrimSingle::SHAPE, CSingle::SHAPE));
 }
 
 #[test]
@@ -170,18 +177,18 @@ fn variant_names_are_logical() {
 }
 
 #[test]
-fn physically_eq_matches_equal_layouts() {
+fn equal_layouts_intern_to_one_shape() {
     static FIELDS: [Field; 2] = [
         Field::new("b", 4, u16::SHAPE),
         Field::new("a", 0, u32::SHAPE),
     ];
-    let reordered = Shape::structure(8, 4, &FIELDS);
+    static REORDERED: Shape = Shape::structure(8, 4, &FIELDS);
 
-    assert_eq!(reordered.fingerprint(), Ab::SHAPE.fingerprint());
-    assert!(reordered.physically_eq(Ab::SHAPE));
-    assert!(Ab::SHAPE.physically_eq(Ab::SHAPE));
-    assert!(Opt::<Id>::SHAPE.physically_eq(Opt::<Id>::SHAPE));
-    assert!(!u32::SHAPE.physically_eq(f32::SHAPE));
+    assert_eq!(REORDERED.fingerprint(), Ab::SHAPE.fingerprint());
+    assert!(same(&REORDERED, Ab::SHAPE));
+    assert!(same(Ab::SHAPE, Ab::SHAPE));
+    assert!(same(Opt::<Id>::SHAPE, Opt::<Id>::SHAPE));
+    assert!(!same(u32::SHAPE, f32::SHAPE));
 }
 
 #[test]

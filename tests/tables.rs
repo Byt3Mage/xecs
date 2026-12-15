@@ -1,8 +1,8 @@
 use std::{error::Error, num::NonZeroU32};
 
 use xecs::{
-    Ecs, Id, InvalidValue, Native, NewTableError, Shape, TableDef, TableError, TableLayout, insert,
-    schema, shape::Field,
+    Ecs, Id, InvalidValue, NameError, Native, NewTableError, Shape, TableDef, TableError,
+    TableLayout, insert, schema, shape::Field,
 };
 
 schema! {
@@ -78,7 +78,6 @@ fn put_row_and_evict() -> Result<(), Box<dyn Error>> {
             target: a
         })
     );
-
     assert_eq!(*ecs.get::<&Amount>(a)?, 9.0);
 
     assert!(ecs.evict::<Threat>(a));
@@ -112,7 +111,6 @@ fn columns_are_named_by_field_and_indexed_by_row() -> Result<(), Box<dyn Error>>
     t.level[r] = 99;
 
     let t = ecs.table::<Threat>();
-
     assert_eq!(t.len(), 3);
     assert_eq!(t.ids(), &ids[..]);
     assert_eq!(&*t.level, &[10, 99, 12]);
@@ -306,13 +304,13 @@ fn rows_resolve_across_index_pages() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn static_tables_are_found_by_name_and_alias() {
-    let ecs = Ecs::new();
+    let mut ecs = Ecs::new();
     let id = Cooldown::KEY.id();
 
     assert_eq!(ecs.find_table("test::tables::Cooldown"), Some(id));
     assert_eq!(ecs.find_table("test::tables::Timer"), Some(id));
     assert_eq!(ecs.table_name(id), Some("test::tables::Cooldown"));
-    assert!(std::ptr::eq(ecs.table_shape(id).unwrap(), Cooldown::SHAPE));
+    assert_eq!(ecs.table_shape(id), Some(ecs.shape_of::<Cooldown>()));
     assert_eq!(ecs.find_table("test::tables::Amount"), None);
 }
 
@@ -372,7 +370,8 @@ fn runtime_tables_hold_rows() -> Result<(), Box<dyn Error>> {
         ("test::tables::Pool", TableLayout::Columns),
         ("test::tables::PoolRows", TableLayout::Rows),
     ] {
-        let pool = ecs.new_table(name, Pool::SHAPE, layout)?;
+        let shape = ecs.shape_of::<Pool>();
+        let pool = ecs.new_table(name, shape, layout)?;
         assert_eq!(ecs.find_table(name), Some(pool));
 
         let a = ecs.insert_empty()?;
@@ -408,31 +407,34 @@ static ZERO_FIELD: Shape = Shape::structure(
 #[test]
 fn runtime_tables_are_checked() {
     let mut ecs = Ecs::new();
+    let pool = ecs.shape_of::<Pool>();
+    let num = ecs.shape_of::<u32>();
+    let zero_field = ecs.types_mut().intern(&ZERO_FIELD);
 
     assert!(matches!(
-        ecs.new_table("test::tables::Threat", Pool::SHAPE, TableLayout::Columns),
-        Err(NewTableError::NameTaken(..))
+        ecs.new_table("test::tables::Threat", pool, TableLayout::Columns),
+        Err(NewTableError::Name(NameError::Taken { .. }))
     ));
     assert!(matches!(
-        ecs.new_table("not a name", Pool::SHAPE, TableLayout::Columns),
-        Err(NewTableError::InvalidName(_))
+        ecs.new_table("not a name", pool, TableLayout::Columns),
+        Err(NewTableError::Name(NameError::Invalid(_)))
     ));
     assert!(matches!(
-        ecs.new_table("test::tables::Num", u32::SHAPE, TableLayout::Columns),
+        ecs.new_table("test::tables::Num", num, TableLayout::Columns),
         Err(NewTableError::NotAStructure)
     ));
     assert!(matches!(
-        ecs.new_table("test::tables::Zero", &ZERO_FIELD, TableLayout::Rows),
-        Err(NewTableError::ZeroSizedField("unit"))
+        ecs.new_table("test::tables::Zero", zero_field, TableLayout::Rows),
+        Err(NewTableError::ZeroSizedField(f)) if &*f == "unit"
     ));
 
     let only_here = ecs
-        .new_table("test::tables::Here", Pool::SHAPE, TableLayout::Columns)
+        .new_table("test::tables::Here", pool, TableLayout::Columns)
         .unwrap();
     let other = Ecs::new();
     let mut out = vec![0; Pool::SHAPE.size()];
     assert!(matches!(
         other.read_bytes(only_here, Id::new(0, NonZeroU32::MIN), &mut out),
-        Err(TableError::UnknownTable(_))
+        Err(TableError::Unknown(_))
     ));
 }

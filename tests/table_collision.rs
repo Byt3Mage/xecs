@@ -1,4 +1,4 @@
-use xecs::{TableDef, schema};
+use xecs::{Ecs, schema};
 
 schema! {
     namespace test::table_collision;
@@ -11,8 +11,8 @@ schema! {
 
 #[test]
 #[should_panic(
-    expected = "table name `test::table_collision::Cooldown` is claimed by both `test::table_collision::Cooldown` and `test::table_collision::Timer`"
+    expected = "static table `test::table_collision::Timer`: `test::table_collision::Cooldown` is already table"
 )]
 fn alias_matching_a_table_name_is_rejected_at_boot() {
-    let _ = Cooldown::KEY.id();
+    let _ = Ecs::new();
 }

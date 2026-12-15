@@ -18,7 +18,9 @@
 /// A component's or table's name is its namespace followed by its
 /// identifier, such as `store::stock::Price`. The name identifies it across
 /// ecs instances and builds; it does not depend on the module the block is
-/// declared in. Components and tables are named separately.
+/// declared in. Components, tables, relations, and types share one name
+/// tree: no two of them have the same name, and no name is both an item and
+/// a namespace.
 ///
 /// Wherever a declaration names a type, it names a data type: a `Native`
 /// type, or a handle declared with [`bind!`](crate::bind), such as `Vec3`
@@ -63,8 +65,8 @@
 /// has edges. Only relating writes it.
 ///
 /// `#[alias(old::Name)]` on a component, table, or relation keeps a former
-/// name resolving to it. A name or alias claimed by two components, two
-/// tables, or two relations panics at boot.
+/// name resolving to it. A name or alias claimed twice panics when an `Ecs`
+/// is created.
 #[macro_export]
 macro_rules! schema {
     (@component [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] $name:ident, $data:ty) => {
@@ -333,8 +335,8 @@ macro_rules! schema {
                         sources: $crate::Arity::$s,
                         cycles: $crate::Cycles::$c,
                         on_target_delete: $crate::OnDelete::$d,
-                        payload: <$crate::schema!(@payload $name $($p)?) as $crate::DataType>::SHAPE,
                     },
+                    <$crate::schema!(@payload $name $($p)?) as $crate::DataType>::SHAPE,
                     <$crate::EdgeOf<$crate::schema!(@payload $name $($p)?)> as $crate::DataType>::SHAPE,
                     <$name as $crate::Component>::KEY,
                 );
@@ -745,9 +747,7 @@ macro_rules! bind {
         }
 
         const _: () = {
-            static SLOT: $crate::KeySlot = $crate::KeySlot::new();
             static KEY: $crate::TypeKey = $crate::TypeKey::new(
-                &SLOT,
                 ::core::concat!($(::core::stringify!($ns), "::",)+ ::core::stringify!($name)),
                 <$name as $crate::DataType>::SHAPE,
             );

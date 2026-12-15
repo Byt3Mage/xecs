@@ -1,4 +1,4 @@
-use xecs::{Component, schema};
+use xecs::{Ecs, schema};
 
 schema! {
     namespace test::shared;
@@ -12,8 +12,8 @@ schema! {
 
 #[test]
 #[should_panic(
-    expected = "component name `test::shared::Old` is claimed by both `test::shared::Armor` and `test::shared::Plating`"
+    expected = "static component `test::shared::Plating`: `test::shared::Old` is already component"
 )]
 fn alias_shared_by_two_components_is_rejected_at_boot() {
-    let _ = Armor::KEY.id();
+    let _ = Ecs::new();
 }

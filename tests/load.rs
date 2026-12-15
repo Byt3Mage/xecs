@@ -1,9 +1,10 @@
 use xecs::{
-    Arity, Cycles, Ecs, Id, Native, OnDelete, Opt, Str, StrError, bind, schema, shape::Kind,
+    Arity, Cycles, Def, Ecs, Id, Native, OnDelete, Opt, ShapeKind, Str, StrError, bind, schema,
 };
 
 bind! {
     namespace test::load;
+
     pub Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
 }
 
@@ -259,7 +260,8 @@ fn runtime_declarations() {
     "#;
     let loaded = load(&mut ecs, src);
 
-    assert!(xecs::find_static_type("game::rt::Pair").is_none());
+    assert!(matches!(ecs.find_def("game::rt::Pair"), Some(Def::Type(_))));
+    assert_eq!(Ecs::new().find_def("game::rt::Pair"), None);
     let spot = ecs.find_component("game::rt::Spot").unwrap();
     assert!(ecs.find_component("game::rt::Tagged").is_some());
 
@@ -274,14 +276,16 @@ fn runtime_declarations() {
         ),
         (Arity::One, Arity::Many, Cycles::Forbidden, OnDelete::Delete)
     );
-    assert_eq!(desc.payload.size(), 8);
+    let payload = ecs.relation_payload(linked).unwrap();
+    assert_eq!(ecs.shape(payload).unwrap().size(), 8);
 
     let e = loaded.get("e").unwrap();
     let f = loaded.get("f").unwrap();
     assert_eq!(ecs.sources_of(linked, e).unwrap(), &[f]);
 
     let ledger = ecs.find_table("game::rt::Ledger").unwrap();
-    let mut row = vec![0; ecs.table_shape(ledger).unwrap().size()];
+    let ledger_shape = ecs.table_shape(ledger).unwrap();
+    let mut row = vec![0; ecs.shape(ledger_shape).unwrap().size()];
     assert!(ecs.read_bytes(ledger, f, &mut row).unwrap());
     assert_eq!(&row[..4], &7u32.to_ne_bytes());
     let marked = ecs.find_table("game::rt::Marked").unwrap();
@@ -305,14 +309,18 @@ fn runtime_layouts_match_rust() {
         component Text: Str<8>;
         "#,
     );
-    let shape = |name: &str| {
+    let shape = |ecs: &Ecs, name: &str| {
         let c = ecs.find_component(name).unwrap();
         ecs.component_shape(c).unwrap()
     };
-    assert!(shape("game::layout::State").physically_eq(<State as Native>::SHAPE));
-    assert!(shape("game::layout::Target").physically_eq(<Opt<Id> as Native>::SHAPE));
-    assert!(shape("game::layout::Text").physically_eq(<Str<8> as Native>::SHAPE));
-    assert!(matches!(shape("game::layout::Text").kind(), Kind::Str(8)));
+    let text = shape(&ecs, "game::layout::Text");
+    assert_eq!(shape(&ecs, "game::layout::State"), ecs.shape_of::<State>());
+    assert_eq!(
+        shape(&ecs, "game::layout::Target"),
+        ecs.shape_of::<Opt<Id>>()
+    );
+    assert_eq!(text, ecs.shape_of::<Str<8>>());
+    assert_eq!(ecs.shape(text).unwrap().kind(), &ShapeKind::Str(8));
 }
 
 #[test]
@@ -417,7 +425,9 @@ fn str_holds_bounded_text() {
     );
     assert_eq!(Str::<4>::try_from("a\0"), Err(StrError::Nul));
 
-    let shape = <Str<4> as Native>::SHAPE;
+    let mut ecs = Ecs::new();
+    let id = ecs.shape_of::<Str<4>>();
+    let shape = ecs.shape(id).unwrap();
     assert!(shape.validate(b"ab\0\0").is_ok());
     assert!(shape.validate(b"abcd").is_ok());
     assert!(shape.validate(b"a\0b\0").is_err());

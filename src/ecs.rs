@@ -1,14 +1,13 @@
 use std::{mem, num::NonZeroU32, sync::atomic::AtomicU32};
 
-use ahash::AHashMap;
 use xecs_blueprint::Template;
 
 use crate::{
-    GetError, IdsExhausted, Query, QueryData, QueryFilter, ReadOnlyData, Shape,
+    DataType, GetError, IdsExhausted, Query, QueryData, QueryFilter, ReadOnlyData,
     archetype::{self, Archetype},
     archetypes::{self, Archetypes},
     component::{
-        self, Component, ComponentDesc, ComponentId,
+        self, Component, ComponentDesc, ComponentId, ComponentInfo,
         registry::{Components, RegisterError},
         signature::Signature,
     },
@@ -16,6 +15,7 @@ use crate::{
         Id,
         allocator::{EntryFlags, IdAllocator, IdRecord, NotAlive},
     },
+    names::{Def, NameError, Names},
     query::{self, access},
     relation::{
         self, NewRelationError, RelMut, RelRef, RelateError, Relation, RelationDesc, RelationId,
@@ -24,6 +24,7 @@ use crate::{
     row::{RowBuf, RowError, Staged},
     set::{SetDef, Sets, Typed, ValuesOf, assert_writable},
     table::{NewTableError, TableDef, TableError, TableId, TableLayout, Tables},
+    types::{ShapeId, ShapeRef, Types},
 };
 
 fn ecs_id_allocate() -> u32 {
@@ -39,10 +40,12 @@ pub struct Ecs {
     pub(crate) archetypes: Archetypes,
     pub(crate) tables: Tables,
     pub(crate) relations: Relations,
-    /// Data types declared at runtime, by path.
-    pub(crate) types: AHashMap<Box<str>, &'static Shape>,
-    /// Templates declared by loaded blueprints, by path.
-    pub(crate) templates: AHashMap<Box<str>, Template>,
+    /// Every shape, interned.
+    pub(crate) types: Types,
+    /// Every name, and what it defines.
+    pub(crate) names: Names,
+    /// Templates declared by loaded blueprints, by id.
+    pub(crate) templates: Vec<Template>,
     /// Scratch space for checked runtime rows, kept between writes.
     staged: Staged,
 }
@@ -55,16 +58,23 @@ impl Default for Ecs {
 
 impl Ecs {
     pub fn new() -> Self {
+        let mut types = Types::new();
+        let components = Components::new(&mut types);
+        let tables = Tables::new(&mut types);
+        let relations = Relations::new(&mut types);
+        let names = Names::new(&mut types);
+
         Self {
             ecs_id: ecs_id_allocate(),
             ids: IdAllocator::new(),
-            components: Components::new(),
+            components,
             sets: Sets::new(),
             archetypes: Archetypes::new(),
-            tables: Tables::new(),
-            relations: Relations::new(),
-            types: AHashMap::new(),
-            templates: AHashMap::new(),
+            tables,
+            relations,
+            types,
+            names,
+            templates: Vec::new(),
             staged: Staged::default(),
         }
     }
@@ -74,10 +84,126 @@ impl Ecs {
         self.ecs_id
     }
 
+    /// The shapes of this `Ecs`.
+    #[inline]
+    pub fn types(&self) -> &Types {
+        &self.types
+    }
+
+    /// The shapes of this `Ecs`, to build new ones.
+    #[inline]
+    pub fn types_mut(&mut self) -> &mut Types {
+        &mut self.types
+    }
+
+    /// The shape `id`, if it is one of this `Ecs`'s.
+    #[inline]
+    pub fn shape(&self, id: ShapeId) -> Option<ShapeRef<'_>> {
+        self.types.get(id)
+    }
+
+    /// The shape of the data type `T`.
+    #[inline]
+    pub fn shape_of<T: DataType>(&mut self) -> ShapeId {
+        self.types.intern(T::SHAPE)
+    }
+
+    /// The names of this `Ecs`.
+    #[inline]
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+
+    /// What `name` defines.
+    #[inline]
+    pub fn find_def(&self, name: &str) -> Option<Def> {
+        self.names.find(name)
+    }
+
+    /// Names the shape `shape` as the type `name`.
+    pub fn new_type(&mut self, name: &str, shape: ShapeId) -> Result<(), NewTypeError> {
+        self.names.check(&[name])?;
+        self.types
+            .get(shape)
+            .ok_or(NewTypeError::UnknownShape(shape))?;
+        self.names.insert(&[name], Def::Type(shape));
+        Ok(())
+    }
+
     /// Creates a new runtime component and returns its [ComponentId].
-    #[inline(always)]
     pub fn new_component(&mut self, desc: ComponentDesc) -> Result<ComponentId, RegisterError> {
-        self.components.new_component(desc)
+        let claims = desc.claims();
+        self.names.check(&claims)?;
+        let layout = self
+            .types
+            .get(desc.shape)
+            .ok_or(RegisterError::UnknownShape(desc.shape))?
+            .layout();
+        let info = ComponentInfo::new(desc.name.clone(), desc.shape, layout, false);
+        let id = self.components.push(info)?;
+        self.names.insert(&claims, Def::Component(id));
+        Ok(id)
+    }
+
+    /// The component named or aliased `name`.
+    #[inline]
+    pub fn find_component(&self, name: &str) -> Option<ComponentId> {
+        match self.names.find(name)? {
+            Def::Component(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Creates a runtime table named `name`, whose rows are values of
+    /// `shape`, a structure with one field per column, stored in `layout`.
+    #[inline]
+    pub fn new_table(
+        &mut self,
+        name: &str,
+        shape: ShapeId,
+        layout: TableLayout,
+    ) -> Result<TableId, NewTableError> {
+        self.names.check(&[name])?;
+        let id = self.tables.push(name, &self.types, shape, layout)?;
+        self.names.insert(&[name], Def::Table(id));
+        Ok(id)
+    }
+
+    /// The table named or aliased `name`.
+    #[inline]
+    pub fn find_table(&self, name: &str) -> Option<TableId> {
+        match self.names.find(name)? {
+            Def::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Creates a runtime relation named `name`, whose edges carry values of
+    /// `payload`, with a component on each source with edges.
+    #[inline]
+    pub fn new_relation(
+        &mut self,
+        name: &str,
+        desc: RelationDesc,
+        payload: ShapeId,
+    ) -> Result<RelationId, NewRelationError> {
+        relation::new_relation(self, name, desc, payload)
+    }
+
+    /// The relation named or aliased `name`.
+    #[inline]
+    pub fn find_relation(&self, name: &str) -> Option<RelationId> {
+        match self.names.find(name)? {
+            Def::Relation(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// The shape of the value each edge of the relation `rel` carries, if
+    /// it is one of this `Ecs`'s.
+    #[inline]
+    pub fn relation_payload(&self, rel: RelationId) -> Option<ShapeId> {
+        self.relations.get(rel).map(|r| r.payload)
     }
 
     /// The name of the component `id`, if it is registered.
@@ -88,14 +214,8 @@ impl Ecs {
 
     /// The data shape of the component `id`, if it is registered.
     #[inline]
-    pub fn component_shape(&self, id: ComponentId) -> Option<&'static Shape> {
+    pub fn component_shape(&self, id: ComponentId) -> Option<ShapeId> {
         self.components.get(id).map(|info| info.shape)
-    }
-
-    /// The component named or aliased `name`.
-    #[inline]
-    pub fn find_component(&self, name: &str) -> Option<ComponentId> {
-        self.components.find(name)
     }
 
     /// Creates an [Id] with no components, as a row of the root archetype.
@@ -179,12 +299,14 @@ impl Ecs {
     /// `row` fails its checks.
     pub fn insert_row(&mut self, row: &RowBuf) -> Result<Id, RowError> {
         let mut staged = mem::take(&mut self.staged);
-        let result = staged.stage(row, &self.components).and_then(|()| {
-            let set = self.sets.intern(row.components(), &self.components);
-            // SAFETY: `staged` holds the value of each sized field of `set`,
-            // in field order.
-            unsafe { archetypes::create(self, set, &staged) }.map_err(RowError::from)
-        });
+        let result = staged
+            .stage(row, &self.components, &self.types)
+            .and_then(|()| {
+                let set = self.sets.intern(row.components(), &self.components);
+                // SAFETY: `staged` holds the value of each sized field of `set`,
+                // in field order.
+                unsafe { archetypes::create(self, set, &staged) }.map_err(RowError::from)
+            });
         self.staged = staged;
         result
     }
@@ -194,7 +316,7 @@ impl Ecs {
     pub fn write_row(&mut self, id: Id, row: &RowBuf) -> Result<(), RowError> {
         let r = self.ids.row(id)?;
         let mut staged = mem::take(&mut self.staged);
-        let result = staged.stage(row, &self.components).map(|()| {
+        let result = staged.stage(row, &self.components, &self.types).map(|()| {
             let set = self.sets.intern(row.components(), &self.components);
             // SAFETY: `r` is live, and `staged` holds the value of each sized
             // field of `set`, in field order.
@@ -253,24 +375,6 @@ impl Ecs {
         self.tables.view_mut::<T>()
     }
 
-    /// Creates a runtime table named `name`, whose rows are values of
-    /// `shape`, a structure with one field per column, stored in `layout`.
-    #[inline]
-    pub fn new_table(
-        &mut self,
-        name: &str,
-        shape: &'static Shape,
-        layout: TableLayout,
-    ) -> Result<TableId, NewTableError> {
-        self.tables.new_table(name, shape, layout)
-    }
-
-    /// The table named or aliased `name`.
-    #[inline]
-    pub fn find_table(&self, name: &str) -> Option<TableId> {
-        self.tables.find(name)
-    }
-
     /// The name of the table `id`, if it is one of this `Ecs`'s.
     #[inline]
     pub fn table_name(&self, id: TableId) -> Option<&str> {
@@ -279,7 +383,7 @@ impl Ecs {
 
     /// The row shape of the table `id`, if it is one of this `Ecs`'s.
     #[inline]
-    pub fn table_shape(&self, id: TableId) -> Option<&'static Shape> {
+    pub fn table_shape(&self, id: TableId) -> Option<ShapeId> {
         self.tables.get(id).map(|t| t.shape)
     }
 
@@ -287,7 +391,7 @@ impl Ecs {
     /// row, replacing any row `id` has there.
     pub fn put_bytes(&mut self, table: TableId, id: Id, bytes: &[u8]) -> Result<(), TableError> {
         self.ids.mark(id, EntryFlags::IN_TABLES)?;
-        self.tables.put_bytes(table, id, bytes)
+        self.tables.put_bytes(&self.types, table, id, bytes)
     }
 
     /// Copies `id`'s row of `table` into `bytes`, one value of its row shape.
@@ -385,23 +489,6 @@ impl Ecs {
         unsafe { RelMut::new(self) }
     }
 
-    /// Creates a runtime relation named `name`, with a component of the same
-    /// name on each source with edges.
-    #[inline]
-    pub fn new_relation(
-        &mut self,
-        name: &str,
-        desc: RelationDesc,
-    ) -> Result<RelationId, NewRelationError> {
-        relation::new_relation(self, name, desc)
-    }
-
-    /// The relation named or aliased `name`.
-    #[inline]
-    pub fn find_relation(&self, name: &str) -> Option<RelationId> {
-        self.relations.find(name)
-    }
-
     /// The name of the relation `rel`, if it is one of this `Ecs`'s.
     #[inline]
     pub fn relation_name(&self, rel: RelationId) -> Option<&str> {
@@ -429,11 +516,8 @@ impl Ecs {
         tgt: Id,
         bytes: &[u8],
     ) -> Result<(), RelateError> {
-        let store = self
-            .relations
-            .get(rel)
-            .ok_or(RelateError::UnknownRelation(rel))?;
-        store.desc.payload.validate(bytes)?;
+        let store = self.relations.get(rel).ok_or(RelateError::Unknown(rel))?;
+        self.types.validate(store.payload, bytes)?;
         // SAFETY: `rel` is a relation of `self`, and `bytes` is a valid value
         // of its payload shape.
         unsafe { relation::relate(self, rel.index(), src, tgt, bytes.as_ptr()) }
@@ -447,9 +531,7 @@ impl Ecs {
         src: Id,
         tgt: Id,
     ) -> Result<bool, RelateError> {
-        self.relations
-            .get(rel)
-            .ok_or(RelateError::UnknownRelation(rel))?;
+        self.relations.get(rel).ok_or(RelateError::Unknown(rel))?;
         self.ids.row(src)?;
         Ok(relation::unrelate(self, rel.index(), src, tgt))
     }
@@ -457,7 +539,7 @@ impl Ecs {
     /// The shape of one edge of the relation `rel`, if it is one of this
     /// `Ecs`'s: the target, then the payload.
     #[inline]
-    pub fn relation_edge(&self, rel: RelationId) -> Option<&'static Shape> {
+    pub fn relation_edge(&self, rel: RelationId) -> Option<ShapeId> {
         self.relations.get(rel).map(|r| r.edge)
     }
 
@@ -470,22 +552,21 @@ impl Ecs {
         id: Id,
         out: &mut Vec<u8>,
     ) -> Result<usize, RelateError> {
-        let store = self
-            .relations
-            .get(rel)
-            .ok_or(RelateError::UnknownRelation(rel))?;
+        let store = self.relations.get(rel).ok_or(RelateError::Unknown(rel))?;
         let (first, len) = relation::edges(self, rel.index(), id);
-        let size = store.edge.size();
+        let size = store.writer.size;
 
         out.clear();
         out.resize(len * size, 0);
+
         for i in 0..len {
             // SAFETY: edge `i` is a valid value of the edge shape, and `out`
             // holds `len` of them.
             unsafe {
-                store
-                    .edge
-                    .copy_value(first.add(i * size).as_ptr(), out.as_mut_ptr().add(i * size))
+                let at = i * size;
+                let src = first.add(at).as_ptr();
+                let dst = out.as_mut_ptr().add(at);
+                self.types.copy_value(store.edge, src, dst);
             };
         }
         Ok(len)
@@ -494,9 +575,7 @@ impl Ecs {
     /// The sources of `id`'s incoming edges in `rel`, in the order they were
     /// added.
     pub fn sources_of(&self, rel: RelationId, id: Id) -> Result<&[Id], RelateError> {
-        self.relations
-            .get(rel)
-            .ok_or(RelateError::UnknownRelation(rel))?;
+        self.relations.get(rel).ok_or(RelateError::Unknown(rel))?;
         Ok(relation::sources(self, rel.index(), id))
     }
 
@@ -550,6 +629,15 @@ impl Ecs {
     pub fn dead_count(&self) -> u32 {
         self.ids.num_dead()
     }
+}
+
+/// A type could not be named. Nothing was named.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NewTypeError {
+    #[error(transparent)]
+    Name(#[from] NameError),
+    #[error("{0} is not a shape of this ecs")]
+    UnknownShape(ShapeId),
 }
 
 /// Appends a row for `id` to the root archetype.

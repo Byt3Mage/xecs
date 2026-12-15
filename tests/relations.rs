@@ -273,7 +273,8 @@ fn deleting_a_target_deletes_its_sources() -> Result<(), Box<dyn Error>> {
 fn relation_components_are_not_written_directly() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
     let [a] = ids::<1>(&mut ecs);
-    let c = ecs.find_component("test::relations::Supplies").unwrap();
+    let rel = ecs.find_relation("test::relations::Supplies").unwrap();
+    let c = ecs.relation_component(rel).unwrap();
 
     let mut row = RowBuf::new();
     row.put(c, &[])?;
@@ -288,6 +289,7 @@ fn runtime_relations_take_bytes() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
     let [a, b, c] = ids::<3>(&mut ecs);
 
+    let (u64_shape, u16_shape) = (ecs.shape_of::<u64>(), ecs.shape_of::<u16>());
     let likes = ecs.new_relation(
         "test::relations::Rt",
         RelationDesc {
@@ -295,8 +297,8 @@ fn runtime_relations_take_bytes() -> Result<(), Box<dyn Error>> {
             sources: Arity::Many,
             cycles: Cycles::Forbidden,
             on_target_delete: OnDelete::Remove,
-            payload: <u64 as xecs::Native>::SHAPE,
         },
+        u64_shape,
     )?;
     let near = ecs.new_relation(
         "test::relations::Near",
@@ -305,8 +307,8 @@ fn runtime_relations_take_bytes() -> Result<(), Box<dyn Error>> {
             sources: Arity::Many,
             cycles: Cycles::Allowed,
             on_target_delete: OnDelete::Remove,
-            payload: <u16 as xecs::Native>::SHAPE,
         },
+        u16_shape,
     )?;
     assert_eq!(ecs.find_relation("test::relations::Rt"), Some(likes));
 
@@ -323,12 +325,13 @@ fn runtime_relations_take_bytes() -> Result<(), Box<dyn Error>> {
     ));
 
     let mut bytes = Vec::new();
-    assert_eq!(ecs.relation_edge(likes).unwrap().size(), 16);
+    let edge = |ecs: &Ecs, rel| ecs.shape(ecs.relation_edge(rel).unwrap()).unwrap().size();
+    assert_eq!(edge(&ecs, likes), 16);
     assert_eq!(ecs.edges_into(likes, a, &mut bytes)?, 1);
     assert_eq!(&bytes[8..], &7u64.to_ne_bytes());
     assert_eq!(ecs.sources_of(likes, b)?, &[a]);
 
-    let size = ecs.relation_edge(near).unwrap().size();
+    let size = edge(&ecs, near);
     assert_eq!(ecs.edges_into(near, a, &mut bytes)?, 2);
     assert_eq!(&bytes[8..10], &1u16.to_ne_bytes());
     assert!(bytes[10..size].iter().all(|&b| b == 0));
@@ -345,6 +348,7 @@ fn runtime_relations_take_bytes() -> Result<(), Box<dyn Error>> {
     assert_eq!(ecs.edges_into(near, a, &mut bytes)?, 0);
     assert!(bytes.is_empty());
 
+    let unit = ecs.shape_of::<()>();
     assert!(
         ecs.new_relation(
             "test::relations::Pos",
@@ -353,8 +357,8 @@ fn runtime_relations_take_bytes() -> Result<(), Box<dyn Error>> {
                 sources: Arity::Many,
                 cycles: Cycles::Allowed,
                 on_target_delete: OnDelete::Remove,
-                payload: <() as xecs::Native>::SHAPE,
             },
+            unit,
         )
         .is_err()
     );

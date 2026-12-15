@@ -9,6 +9,7 @@ mod id;
 mod load;
 mod macros;
 mod memory;
+mod names;
 mod opt;
 mod query;
 mod relation;
@@ -29,14 +30,15 @@ pub use component::{
     COMPONENT_KEYS, Component, ComponentDesc, ComponentId, ComponentInfo, ComponentKey, DataOf,
     registry::RegisterError, signature::Signature, static_components,
 };
-pub use ecs::Ecs;
+pub use ecs::{Ecs, NewTypeError};
 pub use id::{
     Id,
     allocator::{IdsExhausted, NotAlive},
 };
-pub use load::Loaded;
+pub use load::{Loaded, TemplateId};
 #[doc(hidden)]
 pub use memory::TableData;
+pub use names::{Def, Generic, NameError, Names};
 pub use opt::Opt;
 pub use query::{
     EcsMismatch, GetError, Query, QueryGetError,
@@ -66,7 +68,10 @@ pub use table::{RowIndex, TABLE_KEYS, assert_columns};
 pub use type_meta::{HasMeta, TypeMeta};
 #[doc(hidden)]
 pub use types::TYPE_KEYS;
-pub use types::{DataType, DataTypeId, TypeKey, find_static_type, static_types};
+pub use types::{
+    DataType, ShapeError, ShapeField, ShapeId, ShapeKind, ShapeRef, ShapeVariant, TypeKey, Types,
+    static_types,
+};
 pub use utils::KeySlot;
 pub use xecs_blueprint as blueprint;
 pub use xecs_macros::Native;

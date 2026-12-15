@@ -142,7 +142,8 @@ pub enum TypeArg {
     Int(u64),
 }
 
-/// A template: a parameterized entity body, spread into entities.
+/// A template: an entity body, spread into entities. Its parameters, if it
+/// has any, are written in parentheses after its name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
     pub attrs: Attrs,
@@ -202,7 +203,7 @@ pub enum Member {
         payload: Option<Value>,
         body: Vec<Member>,
     },
-    /// `..template(args)`.
+    /// `..template(args)`, or `..template` without arguments.
     Spread {
         template: Path,
         args: Vec<Value>,
@@ -705,8 +706,21 @@ impl Parser {
         self.bump();
         let name = self.ident()?;
         Self::check_attrs(&attrs, &name, "template", false)?;
-        self.expect(P::LParen)?;
         let mut params = Vec::new();
+        if self.eat(P::LParen) {
+            self.params(&mut params)?;
+        }
+        let body = self.block(Ctx::Body)?;
+        Ok(Template {
+            attrs,
+            name,
+            params,
+            body,
+        })
+    }
+
+    /// `$name: Ty = default, ..)`, after the opening parenthesis.
+    fn params(&mut self, params: &mut Vec<Param>) -> Result<(), Error> {
         while !self.at(P::RParen) {
             self.expect(P::Dollar)?;
             let name = self.ident()?;
@@ -723,13 +737,7 @@ impl Parser {
             }
         }
         self.expect(P::RParen)?;
-        let body = self.block(Ctx::Body)?;
-        Ok(Template {
-            attrs,
-            name,
-            params,
-            body,
-        })
+        Ok(())
     }
 
     /// `{ member* }`. A member ending in `}` needs no comma after it; any
@@ -776,15 +784,16 @@ impl Parser {
 
         if self.eat(P::DotDot) {
             let template = self.path()?;
-            self.expect(P::LParen)?;
             let mut args = Vec::new();
-            while !self.at(P::RParen) {
-                args.push(self.value()?);
-                if !self.eat(P::Comma) {
-                    break;
+            if self.eat(P::LParen) {
+                while !self.at(P::RParen) {
+                    args.push(self.value()?);
+                    if !self.eat(P::Comma) {
+                        break;
+                    }
                 }
+                self.expect(P::RParen)?;
             }
-            self.expect(P::RParen)?;
             return Ok(Member::Spread { template, args });
         }
 

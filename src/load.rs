@@ -1,4 +1,4 @@
-use std::{alloc::Layout, mem::offset_of};
+use std::mem::offset_of;
 
 use ahash::AHashMap;
 use xecs_blueprint::{
@@ -6,12 +6,16 @@ use xecs_blueprint::{
 };
 
 use crate::{
-    Arity, ComponentDesc, ComponentId, Cycles, Id, Native, OnDelete, RelationDesc, RelationId,
-    RowBuf, Shape, TableId, TableLayout,
+    Arity, ComponentDesc, ComponentId, Cycles, Id, OnDelete, RelationDesc, RelationId, RowBuf,
+    TableId, TableLayout,
     ecs::Ecs,
-    shape::{Field, Kind, Tag, Variant, write_uint},
-    types::{GENERIC_BUILTINS, builtin, find_static_type},
+    macros::declare_id,
+    names::{Def, Generic, Names},
+    shape::Tag,
+    types::{ShapeError, ShapeField, ShapeId, ShapeKind, Types, write_uint},
 };
+
+declare_id!(TemplateId, "P");
 
 /// The entities a load created, in the order they were declared, each with
 /// the name it was declared with.
@@ -38,20 +42,18 @@ impl Ecs {
     /// registered.
     pub fn load(&mut self, src: &str) -> Result<Loaded, Error> {
         let file = bp::parse(src)?;
-        let names = Names::new(&file);
-        declare(self, &file, &names)?;
+        let scope = Scope::new(&file);
+        declare(self, &file, &scope)?;
 
         let flat = {
             let ecs = &*self;
-            let templates = |p: &Path| {
-                names
-                    .candidates(p)
-                    .iter()
-                    .find_map(|c| ecs.templates.get(c.as_str()))
+            let templates = |p: &Path| match scope.resolve(&ecs.names, p) {
+                Some(Def::Template(t)) => Some(&ecs.templates[t.index()]),
+                _ => None,
             };
             bp::expand(&file, &templates)?
         };
-        instantiate(self, &flat, &names)
+        instantiate(self, &flat, &scope)
     }
 }
 
@@ -64,12 +66,12 @@ fn error(span: Span, message: impl Into<String>) -> Error {
 
 /// How a file's paths resolve: through its `use` items, then its
 /// namespace, then as written.
-struct Names {
+struct Scope {
     namespace: Option<String>,
     uses: Vec<String>,
 }
 
-impl Names {
+impl Scope {
     fn new(file: &File) -> Self {
         Self {
             namespace: file.namespace.as_ref().map(Path::to_string),
@@ -103,61 +105,39 @@ impl Names {
             None => vec![written],
         }
     }
-}
 
-/// What a path names in an `Ecs`.
-enum Item {
-    Component(ComponentId),
-    Relation(RelationId),
-    Table(TableId),
-    Type(&'static Shape),
-    Template,
-}
-
-impl Item {
-    fn kind(&self) -> &'static str {
-        match self {
-            Item::Component(_) => "a component",
-            Item::Relation(_) => "a relation",
-            Item::Table(_) => "a table",
-            Item::Type(_) => "a type",
-            Item::Template => "a template",
-        }
+    /// What `path` names: the first of its candidates that names an item.
+    fn resolve(&self, names: &Names, path: &Path) -> Option<Def> {
+        self.candidates(path)
+            .iter()
+            .filter_map(|c| names.find(c))
+            .find(|&def| def != Def::Namespace)
     }
 }
 
-/// The item named `name`. A relation shares its name with its component;
-/// the relation is found first.
-fn item(ecs: &Ecs, name: &str) -> Option<Item> {
-    if let Some(r) = ecs.find_relation(name) {
-        return Some(Item::Relation(r));
+/// What a definition is, for errors.
+fn kind(def: Def) -> &'static str {
+    match def {
+        Def::Namespace => "a namespace",
+        Def::Component(_) => "a component",
+        Def::Relation(_) => "a relation",
+        Def::Table(_) => "a table",
+        Def::Type(_) | Def::Generic(_) => "a type",
+        Def::Template(_) => "a template",
     }
-    if let Some(c) = ecs.find_component(name) {
-        return Some(Item::Component(c));
-    }
-    if let Some(t) = ecs.find_table(name) {
-        return Some(Item::Table(t));
-    }
-    if let Some(&shape) = ecs.types.get(name) {
-        return Some(Item::Type(shape));
-    }
-    if let Some(shape) = find_static_type(name) {
-        return Some(Item::Type(shape));
-    }
-    ecs.templates.get(name).map(|_| Item::Template)
 }
 
 /// A declaration not yet registered.
 enum Plan {
-    Type(&'static Shape),
-    Component(&'static Shape, Vec<Box<str>>),
-    Relation(RelationDesc),
-    Table(&'static Shape, TableLayout),
+    Type(ShapeId),
+    Component(ShapeId, Vec<Box<str>>),
+    Relation(RelationDesc, ShapeId),
+    Table(ShapeId, TableLayout),
 }
 
 /// Registers the declarations and templates of `file`: every one is checked
 /// before any is registered.
-fn declare(ecs: &mut Ecs, file: &File, names: &Names) -> Result<(), Error> {
+fn declare(ecs: &mut Ecs, file: &File, scope: &Scope) -> Result<(), Error> {
     if file.namespace.is_none() {
         let first = file
             .decls
@@ -176,7 +156,7 @@ fn declare(ecs: &mut Ecs, file: &File, names: &Names) -> Result<(), Error> {
         .map(|d| &d.name)
         .chain(file.templates.iter().map(|t| &t.name));
     for name in declared {
-        if seen.insert(names.full(&name.name), ()).is_some() {
+        if seen.insert(scope.full(&name.name), ()).is_some() {
             return Err(error(
                 name.span,
                 format!("`{}` is declared twice", name.name),
@@ -184,14 +164,15 @@ fn declare(ecs: &mut Ecs, file: &File, names: &Names) -> Result<(), Error> {
         }
     }
 
-    let mut types = Types {
-        ecs,
-        names,
+    let mut builder = Builder {
+        store: &mut ecs.types,
+        names: &ecs.names,
+        scope,
         file: file
             .decls
             .iter()
             .filter(|d| matches!(d.kind, DeclKind::Struct(_) | DeclKind::Enum(..)))
-            .map(|d| (names.full(&d.name.name), d))
+            .map(|d| (scope.full(&d.name.name), d))
             .collect(),
         built: AHashMap::new(),
         building: Vec::new(),
@@ -199,14 +180,14 @@ fn declare(ecs: &mut Ecs, file: &File, names: &Names) -> Result<(), Error> {
 
     let mut plans = Vec::new();
     for d in &file.decls {
-        let name = names.full(&d.name.name);
+        let name = scope.full(&d.name.name);
         let span = d.name.span;
         let plan = match &d.kind {
-            DeclKind::Struct(_) | DeclKind::Enum(..) => Plan::Type(types.named(&name, span)?),
+            DeclKind::Struct(_) | DeclKind::Enum(..) => Plan::Type(builder.named(&name, span)?),
             DeclKind::Component(data) => {
                 let shape = match data {
-                    Some(ty) => types.ty(ty)?,
-                    None => <() as Native>::SHAPE,
+                    Some(ty) => builder.ty(ty)?,
+                    None => builder.unit(),
                 };
                 let aliases = d
                     .attrs
@@ -216,26 +197,30 @@ fn declare(ecs: &mut Ecs, file: &File, names: &Names) -> Result<(), Error> {
                     .collect();
                 Plan::Component(shape, aliases)
             }
-            DeclKind::Relation(props) => Plan::Relation(RelationDesc {
-                targets: arity(props.targets),
-                sources: arity(props.sources),
-                cycles: match props.cycles {
-                    bp::Cycles::Allowed => Cycles::Allowed,
-                    bp::Cycles::Forbidden => Cycles::Forbidden,
-                },
-                on_target_delete: match props.on_target_delete {
-                    bp::OnDelete::Remove => OnDelete::Remove,
-                    bp::OnDelete::Delete => OnDelete::Delete,
-                },
-                payload: match &props.payload {
-                    Some(ty) => types.ty(ty)?,
-                    None => <() as Native>::SHAPE,
-                },
-            }),
+            DeclKind::Relation(props) => {
+                let desc = RelationDesc {
+                    targets: arity(props.targets),
+                    sources: arity(props.sources),
+                    cycles: match props.cycles {
+                        bp::Cycles::Allowed => Cycles::Allowed,
+                        bp::Cycles::Forbidden => Cycles::Forbidden,
+                    },
+                    on_target_delete: match props.on_target_delete {
+                        bp::OnDelete::Remove => OnDelete::Remove,
+                        bp::OnDelete::Delete => OnDelete::Delete,
+                    },
+                };
+                let payload = match &props.payload {
+                    Some(ty) => builder.ty(ty)?,
+                    None => builder.unit(),
+                };
+                Plan::Relation(desc, payload)
+            }
             DeclKind::Table(fields) => {
-                let shape = types.structure(fields)?;
-                if let Kind::Struct(built) = shape.kind()
-                    && let Some(i) = built.iter().position(|f| f.shape.size() == 0)
+                let shape = builder.structure(fields)?;
+                let row = builder.store.shape(shape);
+                if let ShapeKind::Struct(built) = row.kind()
+                    && let Some(i) = built.iter().position(|f| row.child(f.shape).size() == 0)
                 {
                     return Err(error(fields[i].name.span, "a table's fields have sizes"));
                 }
@@ -247,11 +232,10 @@ fn declare(ecs: &mut Ecs, file: &File, names: &Names) -> Result<(), Error> {
             }
         };
 
-        let existing = item(types.ecs, &name);
-        let same = match (&plan, &existing) {
+        let same = match (&plan, ecs.names.find(&name)) {
             (_, None) => {
                 let aliased = !d.attrs.aliases.is_empty();
-                if aliased && matches!(plan, Plan::Relation(_) | Plan::Table(..)) {
+                if aliased && matches!(plan, Plan::Relation(..) | Plan::Table(..)) {
                     return Err(error(
                         span,
                         "aliases apply to components; a relation or table declared at runtime takes none",
@@ -260,31 +244,20 @@ fn declare(ecs: &mut Ecs, file: &File, names: &Names) -> Result<(), Error> {
                 plans.push((name, span, plan));
                 continue;
             }
-            (Plan::Type(shape), Some(Item::Type(old))) => shape.physically_eq(old),
-            (Plan::Component(shape, _), Some(Item::Component(c))) => {
-                let old = types
-                    .ecs
-                    .component_shape(*c)
-                    .expect("a found component exists");
-                shape.physically_eq(old)
+            (Plan::Type(shape), Some(Def::Type(old))) => *shape == old,
+            (Plan::Component(shape, _), Some(Def::Component(c))) => {
+                *shape == ecs.components[c].shape
             }
-            (Plan::Relation(desc), Some(Item::Relation(r))) => {
-                let old = types
-                    .ecs
-                    .relation_desc(*r)
-                    .expect("a found relation exists");
-                (desc.targets == old.targets)
-                    && (desc.sources == old.sources)
-                    && (desc.cycles == old.cycles)
-                    && (desc.on_target_delete == old.on_target_delete)
-                    && desc.payload.physically_eq(old.payload)
+            (Plan::Relation(desc, payload), Some(Def::Relation(r))) => {
+                let old = &ecs.relations.list[r.index()];
+                (*desc == old.desc) && (*payload == old.payload)
             }
-            (Plan::Table(shape, layout), Some(Item::Table(t))) => {
-                let old = types.ecs.tables.get(*t).expect("a found table exists");
-                (*layout == old.layout) && shape.physically_eq(old.shape)
+            (Plan::Table(shape, layout), Some(Def::Table(t))) => {
+                let old = ecs.tables.get(t).expect("a found table exists");
+                (*layout == old.layout) && (*shape == old.shape)
             }
             (_, Some(other)) => {
-                return Err(error(span, format!("`{name}` is already {}", other.kind())));
+                return Err(error(span, format!("`{name}` is already {}", kind(other))));
             }
         };
         if !same {
@@ -295,32 +268,57 @@ fn declare(ecs: &mut Ecs, file: &File, names: &Names) -> Result<(), Error> {
         }
     }
 
+    let mut claims: Vec<(&str, Span)> = Vec::new();
+    for (name, span, plan) in &plans {
+        claims.push((name, *span));
+        if let Plan::Component(_, aliases) = plan {
+            claims.extend(aliases.iter().map(|a| (&**a, *span)));
+        }
+    }
+    let mut templates = Vec::with_capacity(file.templates.len());
     for t in &file.templates {
-        let name = names.full(&t.name.name);
-        match item(types.ecs, &name) {
-            None | Some(Item::Template) => {}
+        let name = scope.full(&t.name.name);
+        let slot = match ecs.names.find(&name) {
+            None => None,
+            Some(Def::Template(id)) => Some(id),
             Some(other) => {
                 return Err(error(
                     t.name.span,
-                    format!("`{name}` is already {}", other.kind()),
+                    format!("`{name}` is already {}", kind(other)),
                 ));
             }
-        }
+        };
+        templates.push((name, t, slot));
+    }
+    claims.extend(
+        templates
+            .iter()
+            .filter(|(_, _, slot)| slot.is_none())
+            .map(|(name, t, _)| (name.as_str(), t.name.span)),
+    );
+    let all: Vec<&str> = claims.iter().map(|&(name, _)| name).collect();
+    if let Err(e) = ecs.names.check(&all) {
+        let taken = e.name();
+        let span = claims
+            .iter()
+            .find(|&&(name, _)| {
+                name.strip_prefix(taken)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+            })
+            .map_or(Span::default(), |&(_, span)| span);
+        return Err(error(span, e.to_string()));
     }
 
     for (name, span, plan) in plans {
         let registered = match plan {
-            Plan::Type(shape) => {
-                ecs.types.insert(name.into(), shape);
-                Ok(())
-            }
+            Plan::Type(shape) => ecs.new_type(&name, shape).map_err(|e| e.to_string()),
             Plan::Component(shape, aliases) => {
                 let mut desc = ComponentDesc::new(name, shape);
                 desc.aliases = aliases;
                 ecs.new_component(desc).map(drop).map_err(|e| e.to_string())
             }
-            Plan::Relation(desc) => ecs
-                .new_relation(&name, desc)
+            Plan::Relation(desc, payload) => ecs
+                .new_relation(&name, desc, payload)
                 .map(drop)
                 .map_err(|e| e.to_string()),
             Plan::Table(shape, layout) => ecs
@@ -331,9 +329,16 @@ fn declare(ecs: &mut Ecs, file: &File, names: &Names) -> Result<(), Error> {
         registered.map_err(|message| error(span, message))?;
     }
 
-    for t in &file.templates {
-        ecs.templates
-            .insert(names.full(&t.name.name).into(), t.clone());
+    for (name, t, slot) in templates {
+        match slot {
+            Some(id) => ecs.templates[id.index()] = t.clone(),
+            None => {
+                let id = TemplateId::from_raw(ecs.templates.len() as u32)
+                    .ok_or_else(|| error(t.name.span, "too many templates"))?;
+                ecs.templates.push(t.clone());
+                ecs.names.insert(&[&name], Def::Template(id));
+            }
+        }
     }
     Ok(())
 }
@@ -345,102 +350,90 @@ fn arity(a: bp::Arity) -> Arity {
     }
 }
 
-/// Moves a value to the heap for good: shapes declared at runtime live as
-/// long as the program.
-fn leak<T>(value: T) -> &'static T {
-    Box::leak(Box::new(value))
+/// Reports a shape that could not be built.
+fn shape_error(span: Span, e: ShapeError) -> Error {
+    error(span, e.to_string())
 }
 
-fn leak_str(s: &str) -> &'static str {
-    Box::leak(s.into())
-}
-
-/// Builds the shapes of the types a file names.
-struct Types<'a> {
-    ecs: &'a Ecs,
+/// Builds the shapes of the types a file names into an `Ecs`'s store.
+struct Builder<'a> {
+    store: &'a mut Types,
     names: &'a Names,
+    scope: &'a Scope,
     /// The file's own `struct` and `enum` declarations, by full path.
     file: AHashMap<String, &'a bp::Decl>,
-    built: AHashMap<String, &'static Shape>,
+    built: AHashMap<String, ShapeId>,
     /// The file's types being built, to find types that contain themselves.
     building: Vec<String>,
 }
 
-impl Types<'_> {
-    fn ty(&mut self, ty: &TypeExpr) -> Result<&'static Shape, Error> {
+impl Builder<'_> {
+    /// The shape of the empty struct.
+    fn unit(&mut self) -> ShapeId {
+        self.store.intern(<() as crate::Native>::SHAPE)
+    }
+
+    fn ty(&mut self, ty: &TypeExpr) -> Result<ShapeId, Error> {
         match ty {
             TypeExpr::Path(path, args) => self.path(path, args),
             TypeExpr::Array(elem, len) => {
                 let elem = self.ty(elem)?;
-                let fits = usize::try_from(*len)
-                    .ok()
-                    .and_then(|len| elem.size().checked_mul(len))
-                    .is_some_and(|size| size <= (isize::MAX as usize));
-                if !fits {
-                    return Err(error(Span::default(), "the array is too large"));
-                }
-                Ok(leak(Shape::array(elem, *len as usize)))
+                let len = usize::try_from(*len)
+                    .map_err(|_| shape_error(Span::default(), ShapeError::TooLarge))?;
+                self.store
+                    .array(elem, len)
+                    .map_err(|e| shape_error(Span::default(), e))
             }
             TypeExpr::Struct(fields) => self.structure(fields),
             TypeExpr::Enum(tag, variants) => self.enumeration(tag.as_ref(), variants),
         }
     }
 
-    fn path(&mut self, path: &Path, args: &[TypeArg]) -> Result<&'static Shape, Error> {
+    fn path(&mut self, path: &Path, args: &[TypeArg]) -> Result<ShapeId, Error> {
         let span = path.span();
-        if let Some(one) = path.single() {
-            if let Some(shape) = builtin(&one.name) {
-                if !args.is_empty() {
-                    return Err(error(span, format!("`{}` takes no arguments", one.name)));
-                }
-                return Ok(shape);
-            }
-            match (&*one.name, args) {
-                ("Str", [TypeArg::Int(cap)]) => {
-                    return match usize::try_from(*cap) {
-                        Ok(cap) if cap <= (isize::MAX as usize) => Ok(leak(Shape::str(cap))),
-                        _ => Err(error(span, "the capacity is too large")),
-                    };
-                }
-                ("Opt", [TypeArg::Type(inner)]) => {
-                    let inner = self.ty(inner)?;
-                    return union(
-                        Tag::U8,
-                        &[("None", Vec::new()), ("Some", vec![("0", inner)])],
-                    )
-                    .map_err(|m| error(span, m));
-                }
-                ("Str", _) => return Err(error(span, "`Str` takes a capacity, as in `Str<24>`")),
-                ("Opt", _) => return Err(error(span, "`Opt` takes one type, as in `Opt<Id>`")),
-                _ => {}
-            }
-        }
-        if !args.is_empty() {
-            return Err(error(
-                span,
-                format!(
-                    "only {} take arguments",
-                    GENERIC_BUILTINS.map(|n| format!("`{n}`")).join(" and ")
-                ),
-            ));
-        }
-
-        for name in self.names.candidates(path) {
+        let no_args = |shape| match args.is_empty() {
+            true => Ok(shape),
+            false => Err(error(span, format!("`{path}` takes no arguments"))),
+        };
+        for name in self.scope.candidates(path) {
             if self.file.contains_key(&name) {
-                return self.named(&name, span);
+                let shape = self.named(&name, span)?;
+                return no_args(shape);
             }
-            if let Some(&shape) = self.ecs.types.get(name.as_str()) {
-                return Ok(shape);
-            }
-            if let Some(shape) = find_static_type(&name) {
-                return Ok(shape);
+            match self.names.find(&name) {
+                None | Some(Def::Namespace) => {}
+                Some(Def::Type(shape)) => return no_args(shape),
+                Some(Def::Generic(g)) => return self.generic(g, args, span),
+                Some(other) => {
+                    return Err(error(
+                        span,
+                        format!("`{path}` is {}, not a type", kind(other)),
+                    ));
+                }
             }
         }
         Err(error(span, format!("no type `{path}`")))
     }
 
+    /// The shape of the built-in `g` with the arguments `args`.
+    fn generic(&mut self, g: Generic, args: &[TypeArg], span: Span) -> Result<ShapeId, Error> {
+        match (g, args) {
+            (Generic::Str, [TypeArg::Int(cap)]) => {
+                let cap =
+                    usize::try_from(*cap).map_err(|_| shape_error(span, ShapeError::TooLarge))?;
+                self.store.str(cap).map_err(|e| shape_error(span, e))
+            }
+            (Generic::Opt, [TypeArg::Type(inner)]) => {
+                let inner = self.ty(inner)?;
+                self.store.opt(inner).map_err(|e| shape_error(span, e))
+            }
+            (Generic::Str, _) => Err(error(span, "`Str` takes a capacity, as in `Str<24>`")),
+            (Generic::Opt, _) => Err(error(span, "`Opt` takes one type, as in `Opt<Id>`")),
+        }
+    }
+
     /// The shape of the file's type `name`.
-    fn named(&mut self, name: &str, span: Span) -> Result<&'static Shape, Error> {
+    fn named(&mut self, name: &str, span: Span) -> Result<ShapeId, Error> {
         if let Some(&shape) = self.built.get(name) {
             return Ok(shape);
         }
@@ -462,8 +455,9 @@ impl Types<'_> {
         Ok(shape)
     }
 
-    /// A struct of `fields`, laid out as `repr(C)` lays them out.
-    fn structure(&mut self, fields: &[bp::Field]) -> Result<&'static Shape, Error> {
+    /// The shapes of `fields`, each named, after checking that no name is
+    /// given twice.
+    fn fields<'f>(&mut self, fields: &'f [bp::Field]) -> Result<Vec<(&'f str, ShapeId)>, Error> {
         let mut shapes = Vec::with_capacity(fields.len());
         for (i, f) in fields.iter().enumerate() {
             if fields[..i].iter().any(|g| g.name.name == f.name.name) {
@@ -472,15 +466,18 @@ impl Types<'_> {
                     format!("`{}` is given twice", f.name.name),
                 ));
             }
-            shapes.push((leak_str(&f.name.name), self.ty(&f.ty)?));
+            shapes.push((&*f.name.name, self.ty(&f.ty)?));
         }
+        Ok(shapes)
+    }
+
+    /// A struct of `fields`, laid out as `repr(C)` lays them out.
+    fn structure(&mut self, fields: &[bp::Field]) -> Result<ShapeId, Error> {
+        let shapes = self.fields(fields)?;
         let span = fields.first().map_or(Span::default(), |f| f.name.span);
-        let (layout, fields) = lay_out(&shapes, 0).map_err(|m| error(span, m))?;
-        Ok(leak(Shape::structure(
-            layout.size(),
-            layout.align(),
-            Box::leak(fields.into_boxed_slice()),
-        )))
+        self.store
+            .structure(&shapes)
+            .map_err(|e| shape_error(span, e))
     }
 
     /// A union of `variants`, laid out as `repr(C, uN)` lays them out, with
@@ -489,37 +486,25 @@ impl Types<'_> {
         &mut self,
         tag: Option<&bp::Ident>,
         variants: &[bp::Variant],
-    ) -> Result<&'static Shape, Error> {
+    ) -> Result<ShapeId, Error> {
+        let tag_span = tag.map_or(Span::default(), |t| t.span);
         let Some(first) = variants.first() else {
-            return Err(error(
-                tag.map_or(Span::default(), |t| t.span),
-                "an enum has variants",
-            ));
+            return Err(error(tag_span, "an enum has variants"));
         };
         let tag = match tag {
-            None => match variants.len() - 1 {
-                0..=0xFF => Tag::U8,
-                0x100..=0xFFFF => Tag::U16,
-                _ => Tag::U32,
-            },
-            Some(t) => {
-                let (tag, max) = match &*t.name {
-                    "u8" => (Tag::U8, u64::from(u8::MAX)),
-                    "u16" => (Tag::U16, u64::from(u16::MAX)),
-                    "u32" => (Tag::U32, u64::from(u32::MAX)),
-                    "u64" => (Tag::U64, u64::MAX),
-                    _ => {
-                        return Err(error(
-                            t.span,
-                            "an enum's tag is `u8`, `u16`, `u32`, or `u64`",
-                        ));
-                    }
-                };
-                if (variants.len() - 1) as u64 > max {
-                    return Err(error(t.span, "the variants do not fit in the tag"));
+            None => None,
+            Some(t) => Some(match &*t.name {
+                "u8" => Tag::U8,
+                "u16" => Tag::U16,
+                "u32" => Tag::U32,
+                "u64" => Tag::U64,
+                _ => {
+                    return Err(error(
+                        t.span,
+                        "an enum's tag is `u8`, `u16`, `u32`, or `u64`",
+                    ));
                 }
-                tag
-            }
+            }),
         };
 
         let mut arms = Vec::with_capacity(variants.len());
@@ -530,82 +515,15 @@ impl Types<'_> {
                     format!("`{}` is given twice", v.name.name),
                 ));
             }
-            let mut fields = Vec::with_capacity(v.fields.len());
-            for (j, f) in v.fields.iter().enumerate() {
-                if v.fields[..j].iter().any(|g| g.name.name == f.name.name) {
-                    return Err(error(
-                        f.name.span,
-                        format!("`{}` is given twice", f.name.name),
-                    ));
-                }
-                fields.push((leak_str(&f.name.name), self.ty(&f.ty)?));
-            }
-            arms.push((leak_str(&v.name.name), fields));
+            arms.push((&*v.name.name, self.fields(&v.fields)?));
         }
-        union(tag, &arms).map_err(|m| error(first.name.span, m))
-    }
-}
-
-/// `fields` laid out one after another from `start`, each at the next
-/// offset its alignment allows. Returns the padded layout of the whole, and
-/// the fields at their offsets.
-fn lay_out(
-    fields: &[(&'static str, &'static Shape)],
-    start: usize,
-) -> Result<(Layout, Vec<Field>), &'static str> {
-    const TOO_LARGE: &str = "the type is too large";
-    let mut layout = Layout::from_size_align(start, 1).map_err(|_| TOO_LARGE)?;
-    let mut out = Vec::with_capacity(fields.len());
-    for &(name, shape) in fields {
-        let (next, offset) = layout.extend(shape.layout()).map_err(|_| TOO_LARGE)?;
-        layout = next;
-        out.push(Field::new(name, offset, shape));
-    }
-    Ok((layout.pad_to_align(), out))
-}
-
-/// A union with tag values `0`, `1`, and so on, laid out as `repr(C, uN)`
-/// lays out an enum: the tag, then the fields of every variant, each laid
-/// out as a struct, at the first offset that suits them all.
-fn union(
-    tag: Tag,
-    variants: &[(&'static str, Vec<(&'static str, &'static Shape)>)],
-) -> Result<&'static Shape, &'static str> {
-    const TOO_LARGE: &str = "the type is too large";
-    let mut payload = Layout::new::<()>();
-    for (_, fields) in variants {
-        let (layout, _) = lay_out(fields, 0)?;
-        let size = payload.size().max(layout.size());
-        let align = payload.align().max(layout.align());
-        payload = Layout::from_size_align(size, align).map_err(|_| TOO_LARGE)?;
-    }
-
-    let start = tag.size().next_multiple_of(payload.align());
-    let align = tag.size().max(payload.align());
-    let size = start
-        .checked_add(payload.size())
-        .map(|end| end.next_multiple_of(align))
-        .filter(|&size| size <= (isize::MAX as usize))
-        .ok_or(TOO_LARGE)?;
-
-    let arms: Vec<Variant> = variants
-        .iter()
-        .enumerate()
-        .map(|(value, (name, fields))| {
-            let (_, fields) = lay_out(fields, 0).expect("laid out above");
-            let fields: Vec<Field> = fields
-                .into_iter()
-                .map(|f| Field::new(f.name, start + f.offset, f.shape))
-                .collect();
-            Variant::new(name, value as u64, Box::leak(fields.into_boxed_slice()))
+        let arms: Vec<(&str, &[(&str, ShapeId)])> =
+            arms.iter().map(|(n, f)| (*n, f.as_slice())).collect();
+        self.store.union(tag, &arms).map_err(|e| match e {
+            ShapeError::TagTooSmall => shape_error(tag_span, e),
+            _ => shape_error(first.name.span, e),
         })
-        .collect();
-    Ok(leak(Shape::union(
-        size,
-        align,
-        tag,
-        Box::leak(arms.into_boxed_slice()),
-    )))
+    }
 }
 
 /// A component's or table's values for one entity, merged in the order
@@ -626,7 +544,7 @@ struct Edge {
 }
 
 /// Creates the entities of `flat`, or none of them.
-fn instantiate(ecs: &mut Ecs, flat: &Flat, names: &Names) -> Result<Loaded, Error> {
+fn instantiate(ecs: &mut Ecs, flat: &Flat, scope: &Scope) -> Result<Loaded, Error> {
     let mut ids = Vec::with_capacity(flat.entities.len());
     for _ in &flat.entities {
         match ecs.insert_empty() {
@@ -638,7 +556,7 @@ fn instantiate(ecs: &mut Ecs, flat: &Flat, names: &Names) -> Result<Loaded, Erro
         }
     }
 
-    if let Err(e) = fill(ecs, flat, names, &ids) {
+    if let Err(e) = fill(ecs, flat, scope, &ids) {
         rollback(ecs, &ids);
         return Err(e);
     }
@@ -660,7 +578,7 @@ fn rollback(ecs: &mut Ecs, ids: &[Id]) {
 }
 
 /// Writes every entity's values, then relates every edge.
-fn fill(ecs: &mut Ecs, flat: &Flat, names: &Names, ids: &[Id]) -> Result<(), Error> {
+fn fill(ecs: &mut Ecs, flat: &Flat, scope: &Scope, ids: &[Id]) -> Result<(), Error> {
     let mut values = Vec::with_capacity(flat.entities.len());
     let mut edges = Vec::new();
     for (e, &id) in flat.entities.iter().zip(ids) {
@@ -668,7 +586,7 @@ fn fill(ecs: &mut Ecs, flat: &Flat, names: &Names, ids: &[Id]) -> Result<(), Err
         for entry in &e.entries {
             match entry {
                 Entry::Value { path, value, span } => {
-                    value_entry(ecs, names, ids, &mut v, path, value.as_ref(), *span)?;
+                    value_entry(ecs, scope, ids, &mut v, path, value.as_ref(), *span)?;
                 }
                 Entry::Edge {
                     rel,
@@ -676,18 +594,13 @@ fn fill(ecs: &mut Ecs, flat: &Flat, names: &Names, ids: &[Id]) -> Result<(), Err
                     payload,
                     span,
                 } => {
-                    let r = names
-                        .candidates(rel)
-                        .iter()
-                        .find_map(|c| ecs.find_relation(c))
-                        .ok_or_else(|| error(*span, format!("no relation `{rel}`")))?;
+                    let Some(Def::Relation(r)) = scope.resolve(&ecs.names, rel) else {
+                        return Err(error(*span, format!("no relation `{rel}`")));
+                    };
                     let tgt =
                         entity(target, ids).map_err(|m| error(*span, format!("`{rel}`: {m}")))?;
-                    let shape = ecs
-                        .relation_desc(r)
-                        .expect("a found relation exists")
-                        .payload;
-                    let payload = bytes(shape, payload.as_ref(), ids)
+                    let shape = ecs.relations.list[r.index()].payload;
+                    let payload = bytes(&ecs.types, shape, payload.as_ref(), ids)
                         .map_err(|m| error(*span, format!("`{rel}`: {m}")))?;
                     edges.push(Edge {
                         rel: r,
@@ -730,7 +643,7 @@ fn fill(ecs: &mut Ecs, flat: &Flat, names: &Names, ids: &[Id]) -> Result<(), Err
 /// earlier value of the same component.
 fn value_entry(
     ecs: &Ecs,
-    names: &Names,
+    scope: &Scope,
     ids: &[Id],
     v: &mut Values,
     path: &Path,
@@ -738,43 +651,51 @@ fn value_entry(
     span: Span,
 ) -> Result<(), Error> {
     let fail = |m: String| error(span, format!("`{path}`: {m}"));
-    for name in names.candidates(path) {
-        if ecs.find_relation(&name).is_some() {
-            return Err(fail(format!(
-                "a relation's edges are written as `{path}(target)`"
-            )));
-        }
-        if let Some(c) = ecs.find_component(&name) {
-            let shape = ecs.component_shape(c).expect("a found component exists");
-            let bytes = bytes(shape, value, ids).map_err(fail)?;
+    match scope.resolve(&ecs.names, path) {
+        Some(Def::Relation(_)) => Err(fail(format!(
+            "a relation's edges are written as `{path}(target)`"
+        ))),
+        Some(Def::Component(c)) => {
+            let shape = ecs.components[c].shape;
+            let bytes = bytes(&ecs.types, shape, value, ids).map_err(fail)?;
             match v.components.iter_mut().find(|(d, _)| *d == c) {
                 Some(slot) => slot.1 = bytes,
                 None => v.components.push((c, bytes)),
             }
-            return Ok(());
+            Ok(())
         }
-        if let Some(t) = ecs.find_table(&name) {
-            let shape = ecs.table_shape(t).expect("a found table exists");
-            if value.is_none() && shape.size() > 0 {
+        Some(Def::Table(t)) => {
+            let shape = ecs.tables.get(t).expect("a found table exists").shape;
+            if value.is_none() && ecs.types.shape(shape).size() > 0 {
                 return Err(fail(
                     "a table row is written whole; give every field".into(),
                 ));
             }
-            let bytes = bytes(shape, value, ids).map_err(fail)?;
+            let bytes = bytes(&ecs.types, shape, value, ids).map_err(fail)?;
             v.tables.push((t, bytes));
-            return Ok(());
+            Ok(())
         }
+        Some(other) => Err(fail(format!(
+            "expected a component or table, found {}",
+            kind(other)
+        ))),
+        None => Err(error(span, format!("no component or table `{path}`"))),
     }
-    Err(error(span, format!("no component or table `{path}`")))
 }
 
-/// The bytes of `value`, or of the zero value when there is none.
-fn bytes(shape: &Shape, value: Option<&Lit>, ids: &[Id]) -> Result<Vec<u8>, String> {
-    let mut out = vec![0; shape.size()];
+/// The bytes of `value`, one value of `shape`, or of the zero value when
+/// there is none.
+fn bytes(
+    types: &Types,
+    shape: ShapeId,
+    value: Option<&Lit>,
+    ids: &[Id],
+) -> Result<Vec<u8>, String> {
+    let mut out = vec![0; types.shape(shape).size()];
     match value {
-        Some(lit) => encode(shape, lit, ids, &mut out)?,
+        Some(lit) => encode(types, shape, lit, ids, &mut out)?,
         None => {
-            if shape.validate(&out).is_err() {
+            if types.validate(shape, &out).is_err() {
                 return Err("its zero value is not valid; give a value".into());
             }
         }
@@ -795,8 +716,15 @@ fn entity(lit: &Lit, ids: &[Id]) -> Result<Id, String> {
 }
 
 /// Writes `lit` into `out`, one zeroed value of `shape`.
-fn encode(shape: &Shape, lit: &Lit, ids: &[Id], out: &mut [u8]) -> Result<(), String> {
-    match (shape.kind(), lit) {
+fn encode(
+    types: &Types,
+    shape: ShapeId,
+    lit: &Lit,
+    ids: &[Id],
+    out: &mut [u8],
+) -> Result<(), String> {
+    use ShapeKind as Kind;
+    match (types.shape(shape).kind(), lit) {
         (Kind::U8, Lit::Int(n)) => int(out, u8::try_from(*n).map(u8::to_ne_bytes), *n),
         (Kind::U16, Lit::Int(n)) => int(out, u16::try_from(*n).map(u16::to_ne_bytes), *n),
         (Kind::U32, Lit::Int(n)) => int(out, u32::try_from(*n).map(u32::to_ne_bytes), *n),
@@ -832,16 +760,22 @@ fn encode(shape: &Shape, lit: &Lit, ids: &[Id], out: &mut [u8]) -> Result<(), St
             if items.len() != *len {
                 return Err(format!("expected {len} items, found {}", items.len()));
             }
-            let size = elem.size();
+            let size = types.shape(*elem).size();
             for (i, item) in items.iter().enumerate() {
-                encode(elem, item, ids, &mut out[(i * size)..((i + 1) * size)])
-                    .map_err(|m| format!("item {i}: {m}"))?;
+                encode(
+                    types,
+                    *elem,
+                    item,
+                    ids,
+                    &mut out[(i * size)..((i + 1) * size)],
+                )
+                .map_err(|m| format!("item {i}: {m}"))?;
             }
             Ok(())
         }
-        (Kind::Struct(fields), Lit::Struct(given)) => encode_fields(fields, given, ids, out),
+        (Kind::Struct(fields), Lit::Struct(given)) => encode_fields(types, fields, given, ids, out),
         (Kind::Union(tag, variants), Lit::Ident { name, .. } | Lit::Variant(name, _)) => {
-            let Some(v) = variants.iter().find(|v| v.name == &**name) else {
+            let Some(v) = variants.iter().find(|v| v.name == *name) else {
                 return Err(format!("no variant `{name}`"));
             };
             let given: &[(Box<str>, Lit)] = match lit {
@@ -850,7 +784,7 @@ fn encode(shape: &Shape, lit: &Lit, ids: &[Id], out: &mut [u8]) -> Result<(), St
                 _ => return Err(format!("`{name}` has fields")),
             };
             write_uint(out, tag.size(), v.value);
-            encode_fields(v.fields, given, ids, out)
+            encode_fields(types, &v.fields, given, ids, out)
         }
         (kind, _) => Err(format!("expected {}", expected(kind))),
     }
@@ -876,29 +810,32 @@ fn int<const N: usize, E>(
 
 /// Writes each of `fields`, which `given` names exactly, at its offset.
 fn encode_fields(
-    fields: &[Field],
+    types: &Types,
+    fields: &[ShapeField],
     given: &[(Box<str>, Lit)],
     ids: &[Id],
     out: &mut [u8],
 ) -> Result<(), String> {
     if let Some((name, _)) = given
         .iter()
-        .find(|(n, _)| !fields.iter().any(|f| f.name == &**n))
+        .find(|(n, _)| !fields.iter().any(|f| f.name == *n))
     {
         return Err(format!("no field `{name}`"));
     }
     for f in fields {
-        let Some((_, value)) = given.iter().find(|(n, _)| &**n == f.name) else {
+        let Some((_, value)) = given.iter().find(|(n, _)| *n == f.name) else {
             return Err(format!("`{}` is missing", f.name));
         };
-        let at = f.offset..(f.offset + f.shape.size());
-        encode(f.shape, value, ids, &mut out[at]).map_err(|m| format!("`{}`: {m}", f.name))?;
+        let at = f.offset..(f.offset + types.shape(f.shape).size());
+        encode(types, f.shape, value, ids, &mut out[at])
+            .map_err(|m| format!("`{}`: {m}", f.name))?;
     }
     Ok(())
 }
 
 /// What a value of `kind` is written as, for errors.
-fn expected(kind: &Kind) -> &'static str {
+fn expected(kind: &ShapeKind) -> &'static str {
+    use ShapeKind as Kind;
     match kind {
         Kind::U8 | Kind::U16 | Kind::U32 | Kind::U64 => "an unsigned integer",
         Kind::I8 | Kind::I16 | Kind::I32 | Kind::I64 => "an integer",

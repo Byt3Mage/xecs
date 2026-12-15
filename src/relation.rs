@@ -1,23 +1,21 @@
 use std::{alloc::Layout, borrow::Cow, marker::PhantomData, mem, ptr::NonNull, sync::LazyLock};
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 
 use crate::{
-    Component, ComponentDesc, ComponentKey, DataType, HasMeta, InvalidValue, Native, Shape,
-    archetypes,
-    component::{ComponentId, registry::RegisterError},
+    Component, ComponentInfo, ComponentKey, DataType, Def, HasMeta, InvalidValue, NameError,
+    Native, Shape, ShapeId, ShapeKind, Types, archetypes,
+    component::ComponentId,
     ecs::Ecs,
     id::{
         Id, IdMap,
         allocator::{EntryFlags, NotAlive},
     },
     macros::declare_id,
-    memory::TableData,
-    memory::{RawBlock, RowLayout},
+    memory::{RawBlock, RowLayout, TableData},
     row::RowSource,
     set::SetId,
-    shape::Kind,
-    utils::{KeySlot, StaticKey, Statics, is_valid_name},
+    utils::{KeySlot, StaticKey, Statics},
 };
 
 declare_id!(RelationId, "R");
@@ -47,7 +45,7 @@ pub enum OnDelete {
 }
 
 /// The properties of a relation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RelationDesc {
     /// Edges per source.
     pub targets: Arity,
@@ -55,8 +53,6 @@ pub struct RelationDesc {
     pub sources: Arity,
     pub cycles: Cycles,
     pub on_target_delete: OnDelete,
-    /// The value each edge carries.
-    pub payload: &'static Shape,
 }
 
 /// The value stored in a source's component for a relation with one target
@@ -93,27 +89,6 @@ unsafe impl<P: DataType> DataType for EdgeOf<P> {
     );
 }
 
-/// The shape of `Edge` with a payload of `payload`, laid out as `Edge` is.
-fn edge_shape(payload: &'static Shape) -> Shape {
-    let (layout, offset) = Layout::new::<Id>()
-        .extend(payload.layout())
-        .expect("edge layout overflows");
-    let fields = Box::leak(Box::new([
-        crate::shape::Field::new("target", 0, <Id as Native>::SHAPE),
-        crate::shape::Field::new("payload", offset, payload),
-    ]));
-    let layout = layout.pad_to_align();
-    Shape::structure(layout.size(), layout.align(), fields)
-}
-
-/// The offset of the payload in an edge of shape `edge`.
-fn payload_offset(edge: &Shape) -> usize {
-    match edge.kind() {
-        Kind::Struct(fields) => fields[1].offset,
-        _ => unreachable!("an edge is a structure"),
-    }
-}
-
 /// A static relation declared with `schema!`.
 #[derive(Debug)]
 pub struct RelationKey {
@@ -121,6 +96,7 @@ pub struct RelationKey {
     path: &'static str,
     aliases: &'static [&'static str],
     desc: RelationDesc,
+    payload: &'static Shape,
     edge: &'static Shape,
     component: &'static ComponentKey,
 }
@@ -132,6 +108,7 @@ impl RelationKey {
         path: &'static str,
         aliases: &'static [&'static str],
         desc: RelationDesc,
+        payload: &'static Shape,
         edge: &'static Shape,
         component: &'static ComponentKey,
     ) -> Self {
@@ -140,6 +117,7 @@ impl RelationKey {
             path,
             aliases,
             desc,
+            payload,
             edge,
             component,
         }
@@ -175,6 +153,11 @@ impl RelationKey {
     #[inline]
     pub const fn desc(&self) -> &RelationDesc {
         &self.desc
+    }
+
+    #[inline]
+    pub const fn payload(&self) -> &'static Shape {
+        self.payload
     }
 
     /// The shape of one edge: the target, then the payload.
@@ -248,7 +231,7 @@ pub enum RelateError {
     #[error(transparent)]
     NotAlive(#[from] NotAlive),
     #[error("{0} is not a relation of this ecs")]
-    UnknownRelation(RelationId),
+    Unknown(RelationId),
     #[error("the edge would close a cycle")]
     Cycle,
     #[error(transparent)]
@@ -258,12 +241,12 @@ pub enum RelateError {
 /// A runtime relation could not be registered. Nothing was registered.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NewRelationError {
-    #[error("`{0}` is not a relation name: expected identifiers joined by `::`")]
-    InvalidName(Box<str>),
-    #[error("relation name `{0}` is already claimed by {1}")]
-    NameTaken(Box<str>, RelationId),
     #[error(transparent)]
-    Component(#[from] RegisterError),
+    Name(#[from] NameError),
+    #[error("{0} is not a shape of this ecs")]
+    UnknownShape(ShapeId),
+    #[error("too many components")]
+    TooManyComponents,
     #[error("too many relations")]
     TooManyRelations,
 }
@@ -448,18 +431,19 @@ impl Lists {
         }
     }
 }
-
 /// One relation's edges.
 pub(crate) struct RelStore {
     pub(crate) name: Cow<'static, str>,
     pub(crate) desc: RelationDesc,
-    /// The shape of one edge.
-    pub(crate) edge: &'static Shape,
+    /// The shape of the value each edge carries.
+    pub(crate) payload: ShapeId,
+    /// The shape of one edge: the target, then the payload.
+    pub(crate) edge: ShapeId,
     /// The component on each source with edges.
     pub(crate) component: ComponentId,
     /// The set holding only `component`.
     set: SetId,
-    writer: EdgeWriter,
+    pub(crate) writer: EdgeWriter,
     /// Edges of each source, with many targets per source.
     forward: Lists,
     /// Sources of each target, as ids.
@@ -467,25 +451,40 @@ pub(crate) struct RelStore {
 }
 
 impl RelStore {
+    /// The store of a relation whose edges have the shape `edge`, a
+    /// structure of the target, then the payload.
     fn new(
         name: Cow<'static, str>,
         desc: RelationDesc,
-        edge: &'static Shape,
+        types: &Types,
+        edge: ShapeId,
         component: ComponentId,
         set: SetId,
     ) -> Self {
+        let shape = types.shape(edge);
+
+        let ShapeKind::Struct(fields) = shape.kind() else {
+            unreachable!("an edge is a structure")
+        };
+
+        let payload = fields
+            .iter()
+            .find(|f| &*f.name == "payload")
+            .expect("an edge has a payload");
+
         Self {
             name,
             desc,
+            payload: payload.shape,
             edge,
             component,
             set,
             writer: EdgeWriter {
-                size: edge.size(),
-                offset: payload_offset(edge),
-                payload: desc.payload,
+                size: shape.size(),
+                offset: payload.offset,
+                payload: shape.child(payload.shape).size(),
             },
-            forward: Lists::new(edge.layout()),
+            forward: Lists::new(shape.layout()),
             reverse: Lists::new(Layout::new::<Id>()),
         }
     }
@@ -495,21 +494,21 @@ impl RelStore {
 /// the runtime relations.
 pub(crate) struct Relations {
     pub(crate) list: Vec<RelStore>,
-    /// Names of runtime relations.
-    names: AHashMap<Box<str>, RelationId>,
     /// Ids collected while deleting, kept between deletes.
     scratch: Vec<Id>,
 }
 
 impl Relations {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(types: &mut Types) -> Self {
         let list = static_relations()
             .iter()
             .map(|k| {
+                let edge = types.intern(k.edge);
                 RelStore::new(
                     Cow::Borrowed(k.path),
                     k.desc,
-                    k.edge,
+                    types,
+                    edge,
                     k.component.id(),
                     SetId::single(k.component),
                 )
@@ -517,17 +516,7 @@ impl Relations {
             .collect();
         Self {
             list,
-            names: AHashMap::new(),
             scratch: Vec::new(),
-        }
-    }
-
-    /// The relation named or aliased `name`.
-    #[inline]
-    pub(crate) fn find(&self, name: &str) -> Option<RelationId> {
-        match statics().find(name) {
-            Some(i) => RelationId::from_raw(i),
-            None => self.names.get(name).copied(),
         }
     }
 
@@ -538,58 +527,70 @@ impl Relations {
     }
 }
 
-/// Registers a runtime relation named `name`, and its component of the same
-/// name.
+/// Registers a runtime relation named `name`, whose edges carry values of
+/// `payload`, with its component, reached through the relation.
 pub(crate) fn new_relation(
     ecs: &mut Ecs,
     name: &str,
     desc: RelationDesc,
+    payload: ShapeId,
 ) -> Result<RelationId, NewRelationError> {
-    if !is_valid_name(name) {
-        return Err(NewRelationError::InvalidName(name.into()));
-    }
-    if let Some(by) = ecs.relations.find(name) {
-        return Err(NewRelationError::NameTaken(name.into(), by));
-    }
+    ecs.names.check(&[name])?;
+
     let id = RelationId::from_raw(ecs.relations.list.len() as u32)
         .ok_or(NewRelationError::TooManyRelations)?;
 
-    let edge: &'static Shape = Box::leak(Box::new(edge_shape(desc.payload)));
+    ecs.types
+        .get(payload)
+        .ok_or(NewRelationError::UnknownShape(payload))?;
+
+    let target = ecs.types.intern(<Id as Native>::SHAPE);
+
+    let edge = ecs
+        .types
+        .structure(&[("target", target), ("payload", payload)])
+        .expect("an edge of a known payload is a valid structure");
+
     let shape = match desc.targets {
         Arity::One => edge,
-        Arity::Many => <() as Native>::SHAPE,
+        Arity::Many => ecs.types.intern(<() as Native>::SHAPE),
     };
+
+    let info = ComponentInfo::new(name.into(), shape, ecs.types.shape(shape).layout(), true);
 
     let component = ecs
         .components
-        .new_managed(ComponentDesc::new(name, shape))?;
+        .push(info)
+        .map_err(|_| NewRelationError::TooManyComponents)?;
+
     let set = ecs.sets.intern(&[component], &ecs.components);
 
-    ecs.relations.names.insert(name.into(), id);
     ecs.relations.list.push(RelStore::new(
         Cow::Owned(name.into()),
         desc,
+        &ecs.types,
         edge,
         component,
         set,
     ));
+
+    ecs.names.insert(&[name], Def::Relation(id));
     Ok(id)
 }
 
 /// How a relation's edges are written.
 #[derive(Clone, Copy)]
-struct EdgeWriter {
+pub(crate) struct EdgeWriter {
     /// The size of one edge.
-    size: usize,
+    pub(crate) size: usize,
     /// The payload's offset in an edge.
     offset: usize,
-    /// The payload's shape.
-    payload: &'static Shape,
+    /// The payload's size.
+    payload: usize,
 }
 
 impl EdgeWriter {
-    /// Writes an edge to `target`, with the payload at `payload`, to `dst`,
-    /// zeroing its padding.
+    /// Writes an edge to `target`, with the payload at `payload`, to `dst`.
     ///
     /// # Safety
     /// `dst` is writable for one edge, and `payload` points to one valid
@@ -598,9 +599,8 @@ impl EdgeWriter {
     unsafe fn write(self, dst: *mut u8, target: Id, payload: *const u8) {
         // SAFETY: forwarded from the caller.
         unsafe {
-            dst.write_bytes(0, self.size);
             dst.cast::<Id>().write_unaligned(target);
-            self.payload.copy_value(payload, dst.add(self.offset));
+            payload.copy_to_nonoverlapping(dst.add(self.offset), self.payload);
         }
     }
 
@@ -612,7 +612,7 @@ impl EdgeWriter {
     #[inline(always)]
     unsafe fn replace(self, dst: *mut u8, payload: *const u8) {
         // SAFETY: forwarded from the caller.
-        unsafe { self.payload.copy_value(payload, dst.add(self.offset)) };
+        unsafe { payload.copy_to_nonoverlapping(dst.add(self.offset), self.payload) };
     }
 }
 
@@ -669,7 +669,7 @@ pub(crate) fn sources(ecs: &Ecs, rel: usize, id: Id) -> &[Id] {
 
 /// The targets of `id`'s edges in relation `rel`.
 fn targets(ecs: &Ecs, rel: usize, id: Id) -> impl Iterator<Item = Id> + '_ {
-    let stride = ecs.relations.list[rel].edge.size();
+    let stride = ecs.relations.list[rel].writer.size;
     let (first, len) = edges(ecs, rel, id);
     // SAFETY: each of the `len` edges starts with its target.
     (0..len).map(move |i| unsafe { first.add(i * stride).cast::<Id>().read() })
@@ -678,7 +678,7 @@ fn targets(ecs: &Ecs, rel: usize, id: Id) -> impl Iterator<Item = Id> + '_ {
 /// The edge from `src` to `tgt` in relation `rel`.
 pub(crate) fn find_edge(ecs: &Ecs, rel: usize, src: Id, tgt: Id) -> Option<NonNull<u8>> {
     let i = targets(ecs, rel, src).position(|t| t == tgt)?;
-    let stride = ecs.relations.list[rel].edge.size();
+    let stride = ecs.relations.list[rel].writer.size;
     // SAFETY: edge `i` is one of `src`'s edges.
     Some(unsafe { edges(ecs, rel, src).0.add(i * stride) })
 }

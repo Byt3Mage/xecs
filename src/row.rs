@@ -3,6 +3,7 @@ use crate::{
     component::{ComponentId, registry::Components},
     id::allocator::{IdsExhausted, NotAlive},
     memory::TableData,
+    types::Types,
 };
 
 /// Values for every sized field of one set, written into one row.
@@ -94,7 +95,12 @@ pub(crate) struct Staged {
 impl Staged {
     /// Checks each value of `row` against its component's shape and converts it
     /// to the column value.
-    pub(crate) fn stage(&mut self, row: &RowBuf, components: &Components) -> Result<(), RowError> {
+    pub(crate) fn stage(
+        &mut self,
+        row: &RowBuf,
+        components: &Components,
+        types: &Types,
+    ) -> Result<(), RowError> {
         self.bytes.clear();
         self.lens.clear();
 
@@ -109,8 +115,8 @@ impl Staged {
 
             let value = &row.bytes[(offset as usize)..((offset + len) as usize)];
 
-            info.shape
-                .validate(value)
+            types
+                .validate(info.shape, value)
                 .map_err(|invalid| RowError::Invalid { component, invalid })?;
 
             let Some(layout) = info.row else { continue };

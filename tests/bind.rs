@@ -1,7 +1,7 @@
 use std::mem::offset_of;
 
 use xecs::{
-    DataType, Id, Native, bind, find_static_type,
+    DataType, Def, Ecs, Id, Native, bind,
     shape::{Field, Kind},
     static_types,
 };
@@ -106,23 +106,15 @@ fn types_are_registered_by_path() {
         ]
     );
 
-    assert!(std::ptr::eq(
-        find_static_type("test::bind::Vec3").unwrap(),
-        Vec3::SHAPE
-    ));
-    assert!(std::ptr::eq(
-        find_static_type("test::bind::Body").unwrap(),
-        <Body as Native>::SHAPE
-    ));
-    assert!(
-        find_static_type("u32")
-            .unwrap()
-            .physically_eq(<u32 as Native>::SHAPE)
-    );
-    assert!(
-        find_static_type("Id")
-            .unwrap()
-            .physically_eq(<Id as Native>::SHAPE)
-    );
-    assert!(find_static_type("glam::Vec3").is_none());
+    let mut ecs = Ecs::new();
+    let vec3 = ecs.shape_of::<Vec3>();
+    let body = ecs.shape_of::<Body>();
+    let u32_shape = ecs.shape_of::<u32>();
+    let id = ecs.shape_of::<Id>();
+    assert_eq!(ecs.find_def("test::bind::Vec3"), Some(Def::Type(vec3)));
+    assert_eq!(ecs.find_def("test::bind::Body"), Some(Def::Type(body)));
+    assert_eq!(ecs.find_def("u32"), Some(Def::Type(u32_shape)));
+    assert_eq!(ecs.find_def("Id"), Some(Def::Type(id)));
+    assert_eq!(ecs.find_def("test::bind"), Some(Def::Namespace));
+    assert_eq!(ecs.find_def("glam::Vec3"), None);
 }

@@ -1,8 +1,6 @@
 use core::fmt;
 use std::{cmp::Ordering, num::NonZeroU32, sync::atomic::AtomicU32};
 
-use ahash::AHashMap;
-
 /// A non-max 32-bit id
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -85,19 +83,18 @@ pub(crate) trait StaticKey: Sync + 'static {
     fn aliases(&self) -> &'static [&'static str];
 }
 
-/// Static keys sorted by path, with every path and alias mapped to its key's
-/// index. A key's id is its index.
+/// Static keys sorted by path. A key's id is its index. Names are claimed
+/// in each `Ecs`'s name tree, which rejects names claimed twice.
 pub(crate) struct Statics<K: 'static> {
     pub(crate) keys: Box<[&'static K]>,
-    names: AHashMap<&'static str, u32>,
 }
 
 impl<K: StaticKey> Statics<K> {
     /// Sorts `keys` by path and stores each key's index in its slot.
     ///
     /// # Panics
-    /// Panics if there are `u32::MAX` keys or more, if a key appears more
-    /// than once, or if a name or alias is claimed twice.
+    /// Panics if there are `u32::MAX` keys or more, or if a key appears
+    /// more than once.
     pub(crate) fn new(keys: &[&'static K]) -> Self {
         let kind = K::KIND;
         assert!(keys.len() < (u32::MAX as usize), "too many {kind} keys");
@@ -108,6 +105,7 @@ impl<K: StaticKey> Statics<K> {
         keys.iter()
             .enumerate()
             .for_each(|(i, k)| k.slot().store(i as u32));
+
         keys.iter().enumerate().for_each(|(i, k)| {
             assert!(
                 k.slot().load() == (i as u32),
@@ -116,29 +114,7 @@ impl<K: StaticKey> Statics<K> {
             );
         });
 
-        let mut names = AHashMap::with_capacity(keys.len());
-        for (i, k) in keys.iter().enumerate() {
-            for name in std::iter::once(k.path()).chain(k.aliases().iter().copied()) {
-                if let Some(prev) = names.insert(name, i as u32) {
-                    let other = keys[prev as usize].path();
-                    if other == k.path() {
-                        panic!("duplicate {kind} name `{name}`");
-                    }
-                    panic!(
-                        "{kind} name `{name}` is claimed by both `{other}` and `{}`",
-                        k.path()
-                    );
-                }
-            }
-        }
-
-        Self { keys, names }
-    }
-
-    /// The index of the key named or aliased `name`.
-    #[inline]
-    pub(crate) fn find(&self, name: &str) -> Option<u32> {
-        self.names.get(name).copied()
+        Self { keys }
     }
 }
 
@@ -151,6 +127,7 @@ pub(crate) const fn str_eq(a: &str, b: &str) -> bool {
     }
 
     let mut i = 0;
+
     while i < a.len() {
         if a[i] != b[i] {
             return false;
@@ -159,16 +136,4 @@ pub(crate) const fn str_eq(a: &str, b: &str) -> bool {
     }
 
     true
-}
-
-/// Whether `name` is one or more identifiers joined by `::`, the form
-/// `schema!` gives static component names.
-pub(crate) fn is_valid_name(name: &str) -> bool {
-    name.split("::").all(|segment| {
-        let mut chars = segment.chars();
-        chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || (c == '_'))
-            && chars.all(|c| c.is_ascii_alphanumeric() || (c == '_'))
-    })
 }

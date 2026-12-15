@@ -109,13 +109,13 @@ impl Variant {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Flags {
+pub struct Flags {
     /// Every byte belongs to a leaf: no padding, in any arm.
-    dense: bool,
+    pub(crate) dense: bool,
     /// Some leaf has bit patterns that are not valid values.
-    validated: bool,
+    pub(crate) validated: bool,
     /// Some leaf is an `Id`.
-    has_ids: bool,
+    pub(crate) has_ids: bool,
 }
 
 impl Shape {
@@ -124,7 +124,7 @@ impl Shape {
     const fn leaf(kind: Kind, layout: Layout) -> Self {
         let validated = matches!(kind, Kind::Bool | Kind::Id);
         let has_ids = matches!(kind, Kind::Id);
-        let code = Fnv::new().u8(kind.code()).finish();
+        let fingerprint = leaf_print(kind.code());
 
         Self {
             layout,
@@ -134,17 +134,13 @@ impl Shape {
                 validated,
                 has_ids,
             },
-            fingerprint: Fingerprint {
-                logical: code,
-                physical: code,
-            },
+            fingerprint,
         }
     }
 
     /// UTF-8 text of at most `cap` bytes, stored in `cap` bytes: the text,
     /// then zeros to the end. The text holds no NUL.
     pub const fn str(cap: usize) -> Self {
-        let code = Fnv::new().u8(STR).usize(cap).finish();
         Self {
             layout: value_layout(cap, 1),
             kind: Kind::Str(cap),
@@ -153,10 +149,7 @@ impl Shape {
                 validated: true,
                 has_ids: false,
             },
-            fingerprint: Fingerprint {
-                logical: code,
-                physical: code,
-            },
+            fingerprint: str_print(cap),
         }
     }
 
@@ -167,24 +160,11 @@ impl Shape {
             None => panic!("array shape size overflows usize"),
         };
 
-        let fingerprint = Fingerprint {
-            logical: Fnv::new()
-                .u8(ARRAY)
-                .u64(elem.fingerprint.logical)
-                .usize(len)
-                .finish(),
-            physical: Fnv::new()
-                .u8(ARRAY)
-                .u64(elem.fingerprint.physical)
-                .usize(len)
-                .finish(),
-        };
-
         Self {
             layout: value_layout(size, elem.align()),
             kind: Kind::Array(elem, len),
             flags: elem.flags,
-            fingerprint,
+            fingerprint: array_print(elem.fingerprint, len),
         }
     }
 
@@ -203,25 +183,15 @@ impl Shape {
             validated: false,
             has_ids: false,
         };
+
         let covered = merge_fields(&mut flags, fields);
         flags.dense = flags.dense && (covered == size);
-
-        let sums = field_sums(fields);
-        let fingerprint = Fingerprint {
-            logical: Fnv::new().u8(STRUCT).u64(sums.logical).finish(),
-            physical: Fnv::new()
-                .u8(STRUCT)
-                .usize(size)
-                .usize(align)
-                .u64(sums.physical)
-                .finish(),
-        };
 
         Self {
             layout,
             kind: Kind::Struct(fields),
             flags,
-            fingerprint,
+            fingerprint: struct_print(size, align, field_sums(fields)),
         }
     }
 
@@ -297,31 +267,15 @@ impl Shape {
             let covered = merge_fields(&mut flags, v.fields);
             flags.dense = flags.dense && ((tag.size() + covered) == size);
 
-            let fields = field_sums(v.fields);
-            let name = Fnv::new().str(v.name);
-            sums.logical = sums.logical.wrapping_add(name.u64(fields.logical).finish());
-            sums.physical = sums
-                .physical
-                .wrapping_add(name.u64(v.value).u64(fields.physical).finish());
+            sums = add_prints(sums, variant_term(v.name, v.value, field_sums(v.fields)));
             i += 1;
         }
-
-        let fingerprint = Fingerprint {
-            logical: Fnv::new().u8(UNION).u64(sums.logical).finish(),
-            physical: Fnv::new()
-                .u8(UNION)
-                .usize(size)
-                .usize(align)
-                .usize(tag.size())
-                .u64(sums.physical)
-                .finish(),
-        };
 
         Self {
             layout,
             kind: Kind::Union(tag, variants),
             flags,
-            fingerprint,
+            fingerprint: union_print(size, align, tag.size(), sums),
         }
     }
 
@@ -373,145 +327,22 @@ impl Shape {
     pub const fn has_ids(&self) -> bool {
         self.flags.has_ids
     }
-    /// Copies the value at `src` to `dst`, writing only the bytes its leaves
-    /// cover. Bytes of `dst` outside every leaf are left as they are.
-    ///
-    /// # Safety
-    /// `src` points to a valid value of this shape, and `dst` is writable for
-    /// one.
-    pub(crate) unsafe fn copy_value(&self, src: *const u8, dst: *mut u8) {
-        if self.is_dense() {
-            // SAFETY: every byte belongs to a leaf.
-            unsafe { src.copy_to_nonoverlapping(dst, self.size()) };
-            return;
-        }
-
-        // SAFETY: each part copied lies within the value.
-        unsafe {
-            match &self.kind {
-                Kind::Array(elem, len) => {
-                    for i in 0..*len {
-                        let at = i * elem.size();
-                        elem.copy_value(src.add(at), dst.add(at));
-                    }
-                }
-                Kind::Struct(fields) => copy_fields(fields, src, dst),
-                Kind::Union(tag, variants) => {
-                    let tag_bytes = std::slice::from_raw_parts(src, tag.size());
-                    let value = read_uint(tag_bytes, 0, tag.size());
-                    src.copy_to_nonoverlapping(dst, tag.size());
-                    if let Some(v) = variants.iter().find(|v| v.value == value) {
-                        copy_fields(v.fields, src, dst);
-                    }
-                }
-                _ => src.copy_to_nonoverlapping(dst, self.size()),
-            }
-        }
-    }
-
-    /// Checks that `bytes`, one value of this shape, form a valid value:
-    /// `bytes` has a length that is the same as the shape size, every
-    /// `Bool` is 0 or 1, every `Id` has a non-zero version, every `Str` is
-    /// UTF-8 followed only by zeros, and every union tag selects a variant,
-    /// whose fields are checked in turn.
-    pub fn validate(&self, bytes: &[u8]) -> Result<(), InvalidValue> {
-        let exp = self.size();
-        let got = bytes.len();
-
-        if exp != got {
-            return Err(InvalidValue::SizeMismatch { exp, got });
-        }
-
-        self.validate_at(bytes, 0)
-    }
-
-    /// Checks the value of this shape at offset `at` of `bytes`.
-    fn validate_at(&self, bytes: &[u8], at: usize) -> Result<(), InvalidValue> {
-        if !self.flags.validated {
-            return Ok(());
-        }
-
-        match &self.kind {
-            Kind::Bool => {
-                if bytes[at] > 1 {
-                    return Err(InvalidValue::InvalidOffset(at));
-                }
-            }
-            Kind::Id => {
-                let version = at + offset_of!(Id, version);
-                if read_uint(bytes, version, 4) == 0 {
-                    return Err(InvalidValue::InvalidOffset(version));
-                }
-            }
-            Kind::Str(cap) => {
-                let text = &bytes[at..(at + cap)];
-                let len = text.iter().position(|&b| b == 0).unwrap_or(*cap);
-                if std::str::from_utf8(&text[..len]).is_err() {
-                    return Err(InvalidValue::InvalidOffset(at));
-                }
-                if let Some(i) = text[len..].iter().position(|&b| b != 0) {
-                    return Err(InvalidValue::InvalidOffset(at + len + i));
-                }
-            }
-            Kind::Array(elem, len) => {
-                for i in 0..*len {
-                    elem.validate_at(bytes, at + (i * elem.size()))?;
-                }
-            }
-            Kind::Struct(fields) => validate_fields(fields, bytes, at)?,
-            Kind::Union(tag, variants) => {
-                let value = read_uint(bytes, at, tag.size());
-                let variant = variants
-                    .iter()
-                    .find(|v| v.value == value)
-                    .ok_or(InvalidValue::InvalidOffset(at))?;
-                validate_fields(variant.fields, bytes, at)?;
-            }
-            _ => {}
-        }
-
-        Ok(())
-    }
 
     #[inline]
     pub const fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
     }
 
-    /// Whether `self` and `other` lay values out identically: the same size,
-    /// alignment and kind, with fields matched by name at the same offsets
-    /// with physically equal shapes, and variants matched by name with the
-    /// same tag values.
-    pub fn physically_eq(&self, other: &Shape) -> bool {
-        if std::ptr::eq(self, other) {
-            return true;
-        }
-        if (self.fingerprint != other.fingerprint) || (self.layout != other.layout) {
-            return false;
-        }
-        match (&self.kind, &other.kind) {
-            (Kind::Array(a, m), Kind::Array(b, n)) => (m == n) && a.physically_eq(b),
-            (Kind::Struct(a), Kind::Struct(b)) => fields_physically_eq(a, b),
-            (Kind::Union(s, a), Kind::Union(t, b)) => {
-                (s == t)
-                    && (a.len() == b.len())
-                    && a.iter().all(|v| {
-                        b.iter().any(|w| {
-                            (v.name == w.name)
-                                && (v.value == w.value)
-                                && fields_physically_eq(v.fields, w.fields)
-                        })
-                    })
-            }
-            (a, b) => a.is_leaf() && (a.code() == b.code()),
-        }
+    #[inline]
+    pub(crate) const fn flags(&self) -> Flags {
+        self.flags
     }
 }
 
 impl Kind {
     /// The kind's byte in fingerprints. Part of the serialized format: these
     /// values never change.
-    const fn code(&self) -> u8 {
+    pub(crate) const fn code(&self) -> u8 {
         match self {
             Kind::Bool => 1,
             Kind::U8 => 2,
@@ -530,10 +361,6 @@ impl Kind {
             Kind::Struct(..) => STRUCT,
             Kind::Union(..) => UNION,
         }
-    }
-
-    const fn is_leaf(&self) -> bool {
-        !matches!(self, Kind::Array(..) | Kind::Struct(..) | Kind::Union(..))
     }
 }
 
@@ -593,27 +420,96 @@ const fn field_sums(fields: &'static [Field]) -> Fingerprint {
     let mut i = 0;
     while i < fields.len() {
         let f = &fields[i];
-        let name = Fnv::new().str(f.name);
-        let print = f.shape.fingerprint;
-        sums.logical = sums.logical.wrapping_add(name.u64(print.logical).finish());
-        sums.physical = sums
-            .physical
-            .wrapping_add(name.usize(f.offset).u64(print.physical).finish());
+        sums = add_prints(sums, field_term(f.name, f.offset, f.shape.fingerprint));
         i += 1;
     }
     sums
 }
 
-/// Whether every field of `a` has a field of `b` with the same name and
-/// offset and a physically equal shape, and the two have as many fields.
-fn fields_physically_eq(a: &[Field], b: &[Field]) -> bool {
-    (a.len() == b.len())
-        && a.iter().all(|f| {
-            b.iter().any(|g| {
-                (f.name == g.name) && (f.offset == g.offset) && f.shape.physically_eq(g.shape)
-            })
-        })
+/// The fingerprint of a leaf whose kind has the byte `code`.
+pub(crate) const fn leaf_print(code: u8) -> Fingerprint {
+    let code = Fnv::new().u8(code).finish();
+    Fingerprint {
+        logical: code,
+        physical: code,
+    }
 }
+
+/// The fingerprint of text of at most `cap` bytes.
+pub(crate) const fn str_print(cap: usize) -> Fingerprint {
+    let code = Fnv::new().u8(STR).usize(cap).finish();
+    Fingerprint {
+        logical: code,
+        physical: code,
+    }
+}
+
+/// The fingerprint of `len` values of a shape fingerprinted `elem`.
+pub(crate) const fn array_print(elem: Fingerprint, len: usize) -> Fingerprint {
+    Fingerprint {
+        logical: Fnv::new().u8(ARRAY).u64(elem.logical).usize(len).finish(),
+        physical: Fnv::new().u8(ARRAY).u64(elem.physical).usize(len).finish(),
+    }
+}
+
+/// One field's term in its parent's sum.
+pub(crate) const fn field_term(name: &str, offset: usize, shape: Fingerprint) -> Fingerprint {
+    let name = Fnv::new().str(name);
+    Fingerprint {
+        logical: name.u64(shape.logical).finish(),
+        physical: name.usize(offset).u64(shape.physical).finish(),
+    }
+}
+
+/// The fingerprint of a struct whose fields sum to `sums`.
+pub(crate) const fn struct_print(size: usize, align: usize, sums: Fingerprint) -> Fingerprint {
+    Fingerprint {
+        logical: Fnv::new().u8(STRUCT).u64(sums.logical).finish(),
+        physical: Fnv::new()
+            .u8(STRUCT)
+            .usize(size)
+            .usize(align)
+            .u64(sums.physical)
+            .finish(),
+    }
+}
+
+/// One variant's term in its union's sum, given its fields' sum.
+pub(crate) const fn variant_term(name: &str, value: u64, fields: Fingerprint) -> Fingerprint {
+    let name = Fnv::new().str(name);
+    Fingerprint {
+        logical: name.u64(fields.logical).finish(),
+        physical: name.u64(value).u64(fields.physical).finish(),
+    }
+}
+
+/// The fingerprint of a union whose variants sum to `sums`.
+pub(crate) const fn union_print(
+    size: usize,
+    align: usize,
+    tag_size: usize,
+    sums: Fingerprint,
+) -> Fingerprint {
+    Fingerprint {
+        logical: Fnv::new().u8(UNION).u64(sums.logical).finish(),
+        physical: Fnv::new()
+            .u8(UNION)
+            .usize(size)
+            .usize(align)
+            .usize(tag_size)
+            .u64(sums.physical)
+            .finish(),
+    }
+}
+
+/// `a` and `b` added term by term.
+pub(crate) const fn add_prints(a: Fingerprint, b: Fingerprint) -> Fingerprint {
+    Fingerprint {
+        logical: a.logical.wrapping_add(b.logical),
+        physical: a.physical.wrapping_add(b.physical),
+    }
+}
+
 /// The layout of a value of `size` bytes aligned to `align`.
 const fn value_layout(size: usize, align: usize) -> Layout {
     if !align.is_power_of_two() {
@@ -678,45 +574,6 @@ pub enum InvalidValue {
     SizeMismatch { exp: usize, got: usize },
     #[error("the leaf or union tag at byte {0} is out of range")]
     InvalidOffset(usize),
-}
-
-/// Checks each of `fields`, at offsets past `at`.
-fn validate_fields(fields: &[Field], bytes: &[u8], at: usize) -> Result<(), InvalidValue> {
-    fields
-        .iter()
-        .try_for_each(|f| f.shape.validate_at(bytes, at + f.offset))
-}
-
-/// Copies each of `fields` from the value at `src` to `dst`.
-///
-/// # Safety
-/// As `Shape::copy_value`, for the structure holding `fields`.
-unsafe fn copy_fields(fields: &[Field], src: *const u8, dst: *mut u8) {
-    for f in fields {
-        // SAFETY: the field lies within the value.
-        unsafe { f.shape.copy_value(src.add(f.offset), dst.add(f.offset)) };
-    }
-}
-
-/// The native-endian unsigned integer of `size` bytes, at most 8, at `at`.
-fn read_uint(bytes: &[u8], at: usize, size: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    let src = &bytes[at..(at + size)];
-    #[cfg(target_endian = "little")]
-    buf[..size].copy_from_slice(src);
-    #[cfg(target_endian = "big")]
-    buf[(8 - size)..].copy_from_slice(src);
-    u64::from_ne_bytes(buf)
-}
-
-/// Writes `value` as a native-endian unsigned integer of `size` bytes, at
-/// most 8, at the start of `out`.
-pub(crate) fn write_uint(out: &mut [u8], size: usize, value: u64) {
-    let bytes = value.to_ne_bytes();
-    #[cfg(target_endian = "little")]
-    out[..size].copy_from_slice(&bytes[..size]);
-    #[cfg(target_endian = "big")]
-    out[..size].copy_from_slice(&bytes[(8 - size)..]);
 }
 
 /// Folds the flags of `fields` into `flags`, returning the bytes they cover.

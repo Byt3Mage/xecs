@@ -138,8 +138,9 @@ fn invalid_values_are_rejected_and_nothing_is_written() -> Result<(), Box<dyn Er
     row.put(Hp::KEY.id(), &[0, 0])?;
     assert!(matches!(
         ecs.write_row(a, &row),
-        Err(RowError::Invalid {
-            invalid: InvalidValue::SizeMismatch { exp: 4, got: 2 },
+        Err(RowError::WrongSize {
+            expected: 4,
+            got: 2,
             ..
         })
     ));
@@ -163,7 +164,8 @@ fn repeated_and_unknown_components_are_rejected() -> Result<(), Box<dyn Error>> 
     ));
 
     let mut other = Ecs::new();
-    let unknown = other.new_component(ComponentDesc::new("test::rows::Elsewhere", u32::SHAPE))?;
+    let u32_shape = other.shape_of::<u32>();
+    let unknown = other.new_component(ComponentDesc::new("test::rows::Elsewhere", u32_shape))?;
     row.clear();
     row.put(unknown, &7u32.to_ne_bytes())?;
     assert!(matches!(ecs.insert_row(&row), Err(RowError::UnknownComponent(c)) if c == unknown));
@@ -175,7 +177,8 @@ fn repeated_and_unknown_components_are_rejected() -> Result<(), Box<dyn Error>> 
 #[test]
 fn runtime_components_are_writable_and_removable() -> Result<(), Box<dyn Error>> {
     let mut ecs = Ecs::new();
-    let mana = ecs.new_component(ComponentDesc::new("test::rows::Mana", u32::SHAPE))?;
+    let u32_shape = ecs.shape_of::<u32>();
+    let mana = ecs.new_component(ComponentDesc::new("test::rows::Mana", u32_shape))?;
 
     let mut row = RowBuf::new();
     row.put(mana, &7u32.to_ne_bytes())?

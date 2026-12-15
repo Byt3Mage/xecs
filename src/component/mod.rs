@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::LazyLock};
+use std::{alloc::Layout, borrow::Cow, sync::LazyLock};
 
 use crate::{
     Shape,
@@ -6,7 +6,7 @@ use crate::{
     macros::declare_id,
     memory::RowLayout,
     type_meta::{HasMeta, TypeMeta},
-    types::DataType,
+    types::{DataType, ShapeId},
     utils::{KeySlot, StaticKey, Statics, str_eq},
 };
 
@@ -182,11 +182,6 @@ pub fn static_components() -> &'static [&'static ComponentKey] {
     &statics().keys
 }
 
-/// The static component named or aliased `name`.
-pub fn find_static(name: &str) -> Option<ComponentId> {
-    statics().find(name).and_then(ComponentId::from_raw)
-}
-
 //// A component declared with `schema!`, named by its own type.
 ///
 /// # Safety
@@ -207,16 +202,17 @@ pub fn id<C: Component>() -> ComponentId {
     C::KEY.id()
 }
 
+/// A component to register at runtime.
 #[derive(Debug, Clone)]
 pub struct ComponentDesc {
     pub name: Box<str>,
     pub aliases: Vec<Box<str>>,
-    pub shape: &'static Shape,
+    pub shape: ShapeId,
 }
 
 impl ComponentDesc {
     #[inline]
-    pub fn new(name: impl Into<Box<str>>, shape: &'static Shape) -> Self {
+    pub fn new(name: impl Into<Box<str>>, shape: ShapeId) -> Self {
         Self {
             name: name.into(),
             aliases: Vec::new(),
@@ -230,6 +226,13 @@ impl ComponentDesc {
         self.aliases.push(name.into());
         self
     }
+
+    /// The name, then the aliases.
+    pub(crate) fn claims(&self) -> Vec<&str> {
+        std::iter::once(&*self.name)
+            .chain(self.aliases.iter().map(|a| &**a))
+            .collect()
+    }
 }
 
 pub struct ComponentInfo {
@@ -237,8 +240,8 @@ pub struct ComponentInfo {
     pub name: Cow<'static, str>,
     /// The column layout, or `None` for a tag, which has no column.
     pub row: Option<RowLayout>,
-    /// The layout of the component's data.
-    pub shape: &'static Shape,
+    /// The shape of the component's data.
+    pub shape: ShapeId,
     /// The component belongs to a relation, and only relating writes it.
     pub managed: bool,
     /// Every archetype whose signature holds the component, ascending.
@@ -247,24 +250,24 @@ pub struct ComponentInfo {
 
 impl ComponentInfo {
     #[inline]
-    pub(crate) fn from_key(key: &ComponentKey) -> Self {
+    pub(crate) fn from_key(key: &ComponentKey, shape: ShapeId) -> Self {
         Self {
             name: Cow::Borrowed(key.path),
             row: RowLayout::new(key.meta.layout),
-            shape: key.shape,
+            shape,
             managed: key.managed,
             archetypes: vec![],
         }
     }
 
     #[inline]
-    pub(crate) fn from_desc(name: Box<str>, shape: &'static Shape) -> Self {
+    pub(crate) fn new(name: Box<str>, shape: ShapeId, layout: Layout, managed: bool) -> Self {
         Self {
             name: Cow::Owned(name.into()),
-            row: RowLayout::new(shape.layout()),
+            row: RowLayout::new(layout),
             shape,
+            managed,
             archetypes: vec![],
-            managed: false,
         }
     }
 

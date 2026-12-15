@@ -562,3 +562,25 @@ fn comments_are_skipped() {
     assert_eq!(values(&f.entities[0].entries).len(), 2);
     assert_eq!(error("e { } /* open"), "1:7: unterminated comment");
 }
+
+#[test]
+fn parentheses_are_optional_without_arguments() {
+    let f = flat(
+        r#"
+        template frozen { Frozen }
+        template unit($hp: f32 = 10.0) { Health: $hp }
+        a { ..frozen, ..unit }
+        b { ..frozen(), ..unit() }
+        "#,
+    );
+    let (_, a) = named(&f, "a");
+    let (_, b) = named(&f, "b");
+    assert_eq!(values(a), values(b));
+    assert_eq!(
+        values(a),
+        [
+            ("Frozen".into(), None),
+            ("Health".into(), Some(Lit::Float(10.0))),
+        ]
+    );
+}

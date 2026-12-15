@@ -1,4 +1,4 @@
-use xecs::{Component, schema};
+use xecs::{Ecs, schema};
 
 schema! {
     namespace test::collision;
@@ -11,8 +11,8 @@ schema! {
 
 #[test]
 #[should_panic(
-    expected = "component name `test::collision::Health` is claimed by both `test::collision::Health` and `test::collision::Vitality`"
+    expected = "static component `test::collision::Vitality`: `test::collision::Health` is already component"
 )]
 fn alias_matching_a_name_is_rejected_at_boot() {
-    let _ = Health::KEY.id();
+    let _ = Ecs::new();
 }

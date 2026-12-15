@@ -1,11 +1,10 @@
 use std::{
+    alloc::Layout,
     borrow::Cow,
     mem::MaybeUninit,
     ops::{Deref, DerefMut, Index, IndexMut},
     sync::LazyLock,
 };
-
-use ahash::AHashMap;
 
 use crate::{
     InvalidValue, Native, Shape,
@@ -13,8 +12,9 @@ use crate::{
     macros::declare_id,
     memory::RowLayout,
     memory::{Column, TableData},
-    shape::{Field, Kind},
-    utils::is_valid_name,
+    names::NameError,
+    shape::Kind,
+    types::{ShapeId, ShapeKind, Types},
     utils::{KeySlot, StaticKey, Statics},
 };
 
@@ -180,14 +180,14 @@ pub const fn assert_columns(shape: &Shape) {
 /// A runtime table could not be registered. Nothing was registered.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NewTableError {
-    #[error("`{0}` is not a table name: expected identifiers joined by `::`")]
-    InvalidName(Box<str>),
-    #[error("table name `{0}` is already claimed by {1}")]
-    NameTaken(Box<str>, TableId),
+    #[error(transparent)]
+    Name(#[from] NameError),
+    #[error("{0} is not a shape of this ecs")]
+    UnknownShape(ShapeId),
     #[error("a table's row shape is a structure")]
     NotAStructure,
     #[error("field `{0}` is zero-sized")]
-    ZeroSizedField(&'static str),
+    ZeroSizedField(Box<str>),
     #[error("too many tables")]
     TooManyTables,
 }
@@ -196,7 +196,7 @@ pub enum NewTableError {
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 pub enum TableError {
     #[error("{0} is not a table of this ecs")]
-    UnknownTable(TableId),
+    Unknown(TableId),
     #[error(transparent)]
     NotAlive(#[from] NotAlive),
     #[error(transparent)]
@@ -286,9 +286,11 @@ impl<'a> RowIndex<'a> {
 /// Rows of a row shape, at most one per id.
 pub(crate) struct Store {
     pub(crate) name: Cow<'static, str>,
-    pub(crate) shape: &'static Shape,
-    /// The fields of `shape`.
-    fields: &'static [Field],
+    pub(crate) shape: ShapeId,
+    /// The size of one row.
+    size: usize,
+    /// The offset and size of each field of `shape`.
+    fields: Box<[(usize, usize)]>,
     /// Columns: column `i` stores field `i`. Rows: column 0 stores whole rows,
     /// when there are fields.
     pub(crate) layout: TableLayout,
@@ -298,15 +300,18 @@ pub(crate) struct Store {
 
 impl Store {
     /// The table of rows of `shape`, a structure whose fields have sizes.
-    fn new(name: Cow<'static, str>, shape: &'static Shape, layout: TableLayout) -> Self {
-        let Kind::Struct(fields) = shape.kind() else {
-            unreachable!("a table's row is a structure")
+    fn new(
+        name: Cow<'static, str>,
+        shape: ShapeId,
+        row: Layout,
+        fields: &[(usize, Layout)],
+        layout: TableLayout,
+    ) -> Self {
+        let layouts = match layout {
+            TableLayout::Rows if !fields.is_empty() => vec![row],
+            _ => fields.iter().map(|&(_, l)| l).collect(),
         };
 
-        let layouts = match layout {
-            TableLayout::Rows if !fields.is_empty() => vec![shape.layout()],
-            _ => fields.iter().map(|f| f.shape.layout()).collect(),
-        };
         let columns = layouts
             .into_iter()
             .map(|l| RowLayout::new(l).map(Column::new))
@@ -316,7 +321,8 @@ impl Store {
         Self {
             name,
             shape,
-            fields,
+            size: row.size(),
+            fields: fields.iter().map(|&(o, l)| (o, l.size())).collect(),
             layout,
             data: TableData::new(columns),
             index: IdMap::default(),
@@ -374,12 +380,7 @@ impl Store {
         unsafe {
             match self.whole() {
                 false => self.data.column(i as u32).row(row).as_ptr(),
-                true => self
-                    .data
-                    .column(0)
-                    .row(row)
-                    .as_ptr()
-                    .add(self.fields[i].offset),
+                true => self.data.column(0).row(row).as_ptr().add(self.fields[i].0),
             }
         }
     }
@@ -404,17 +405,17 @@ impl Store {
             // capacity.
             unsafe {
                 let dst = self.data.column(0).row(row).as_ptr();
-                src.copy_to_nonoverlapping(dst, self.shape.size());
+                src.copy_to_nonoverlapping(dst, self.size);
             }
             return;
         }
 
-        for (i, f) in self.fields.iter().enumerate() {
+        for (i, &(off, size)) in self.fields.iter().enumerate() {
             // SAFETY: field `i`'s value is at `src + offset`, and `row` is
             // within capacity.
             unsafe {
-                src.add(f.offset)
-                    .copy_to_nonoverlapping(self.field(i, row), f.shape.size())
+                src.add(off)
+                    .copy_to_nonoverlapping(self.field(i, row), size)
             };
         }
     }
@@ -439,17 +440,17 @@ impl Store {
             // table.
             unsafe {
                 let src = self.data.column(0).row(row).as_ptr();
-                src.copy_to_nonoverlapping(dst, self.shape.size());
+                src.copy_to_nonoverlapping(dst, self.size);
             }
             return true;
         }
 
-        for (i, f) in self.fields.iter().enumerate() {
+        for (i, &(off, size)) in self.fields.iter().enumerate() {
             // SAFETY: field `i`'s value goes to `dst + offset`, and `row` is a
             // row of the table.
             unsafe {
                 self.field(i, row)
-                    .copy_to_nonoverlapping(dst.add(f.offset), f.shape.size())
+                    .copy_to_nonoverlapping(dst.add(off), size)
             };
         }
         true
@@ -475,20 +476,31 @@ impl Store {
 /// runtime tables.
 pub(crate) struct Tables {
     list: Vec<Store>,
-    /// Names and aliases of runtime tables.
-    names: AHashMap<Box<str>, TableId>,
 }
 
 impl Tables {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(types: &mut Types) -> Self {
         let list = static_tables()
             .iter()
-            .map(|k| Store::new(Cow::Borrowed(k.path), k.shape, k.layout))
+            .map(|k| {
+                let Kind::Struct(fields) = k.shape.kind() else {
+                    unreachable!("a table's row is a structure")
+                };
+                let fields: Vec<_> = fields
+                    .iter()
+                    .map(|f| (f.offset, f.shape.layout()))
+                    .collect();
+                let shape = types.intern(k.shape);
+                Store::new(
+                    Cow::Borrowed(k.path),
+                    shape,
+                    k.shape.layout(),
+                    &fields,
+                    k.layout,
+                )
+            })
             .collect();
-        Self {
-            list,
-            names: AHashMap::new(),
-        }
+        Self { list }
     }
 
     /// The table `id`, if it is one of this `Ecs`'s.
@@ -497,41 +509,35 @@ impl Tables {
         self.list.get(id.index())
     }
 
-    /// The table named or aliased `name`.
-    #[inline]
-    pub(crate) fn find(&self, name: &str) -> Option<TableId> {
-        match statics().find(name) {
-            Some(i) => TableId::from_raw(i),
-            None => self.names.get(name).copied(),
-        }
-    }
-
-    /// Registers a table named `name` whose rows are values of `shape`,
-    /// stored in `layout`.
-    pub(crate) fn new_table(
+    /// Adds a table named `name`, whose rows are values of `shape`, stored
+    /// in `layout`. The name is claimed by the caller.
+    pub(crate) fn push(
         &mut self,
         name: &str,
-        shape: &'static Shape,
+        types: &Types,
+        shape: ShapeId,
         layout: TableLayout,
     ) -> Result<TableId, NewTableError> {
-        if !is_valid_name(name) {
-            return Err(NewTableError::InvalidName(name.into()));
-        }
-        if let Some(by) = self.find(name) {
-            return Err(NewTableError::NameTaken(name.into(), by));
-        }
-
-        let Kind::Struct(fields) = shape.kind() else {
+        let row = types.get(shape).ok_or(NewTableError::UnknownShape(shape))?;
+        let ShapeKind::Struct(fields) = row.kind() else {
             return Err(NewTableError::NotAStructure);
         };
-        if let Some(f) = fields.iter().find(|f| f.shape.size() == 0) {
-            return Err(NewTableError::ZeroSizedField(f.name));
+        if let Some(f) = fields.iter().find(|f| row.child(f.shape).size() == 0) {
+            return Err(NewTableError::ZeroSizedField(f.name.clone()));
         }
 
         let id = TableId::from_raw(self.list.len() as u32).ok_or(NewTableError::TooManyTables)?;
-        self.names.insert(name.into(), id);
-        self.list
-            .push(Store::new(Cow::Owned(name.into()), shape, layout));
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|f| (f.offset, row.child(f.shape).layout()))
+            .collect();
+        self.list.push(Store::new(
+            Cow::Owned(name.into()),
+            shape,
+            row.layout(),
+            &fields,
+            layout,
+        ));
         Ok(id)
     }
 
@@ -551,6 +557,7 @@ impl Tables {
     /// `id` is live.
     pub(crate) fn put_bytes(
         &mut self,
+        types: &Types,
         table: TableId,
         id: Id,
         bytes: &[u8],
@@ -558,9 +565,9 @@ impl Tables {
         let t = self
             .list
             .get_mut(table.index())
-            .ok_or(TableError::UnknownTable(table))?;
+            .ok_or(TableError::Unknown(table))?;
 
-        t.shape.validate(bytes)?;
+        types.validate(t.shape, bytes)?;
         // SAFETY: `id` is live, and `bytes` is a valid value of the shape.
         unsafe { t.put(id, bytes.as_ptr()) };
         Ok(())
@@ -588,8 +595,15 @@ impl Tables {
         id: Id,
         bytes: &mut [u8],
     ) -> Result<bool, TableError> {
-        let t = self.get(table).ok_or(TableError::UnknownTable(table))?;
-        check_size(t.shape, bytes.len())?;
+        let t = self.get(table).ok_or(TableError::Unknown(table))?;
+
+        if t.size != bytes.len() {
+            return Err(TableError::Invalid(InvalidValue::SizeMismatch {
+                exp: t.size,
+                got: bytes.len(),
+            }));
+        }
+
         // SAFETY: `bytes` holds one value of the shape, and its bytes stay
         // initialized as only fields are copied.
         Ok(unsafe { t.read(id, bytes.as_mut_ptr(), false) })
@@ -615,7 +629,7 @@ impl Tables {
         self.list
             .get_mut(table.index())
             .map(|t| t.evict(id))
-            .ok_or(TableError::UnknownTable(table))
+            .ok_or(TableError::Unknown(table))
     }
 
     /// Removes `id`'s row from every table holding one.
@@ -655,15 +669,5 @@ impl std::ops::IndexMut<&'static TableKey> for Tables {
     #[inline(always)]
     fn index_mut(&mut self, index: &'static TableKey) -> &mut Store {
         &mut self[index.id()]
-    }
-}
-
-/// Fails unless `len` bytes are one value of `shape`.
-#[inline]
-fn check_size(shape: &Shape, got: usize) -> Result<(), InvalidValue> {
-    let exp = shape.size();
-    match exp == got {
-        true => Ok(()),
-        false => Err(InvalidValue::SizeMismatch { exp, got }),
     }
 }
