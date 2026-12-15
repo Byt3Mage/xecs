@@ -17,7 +17,7 @@
 ///
 /// A component's or table's name is its namespace followed by its
 /// identifier, such as `store::stock::Price`. The name identifies it across
-/// ecs instances and builds; it does not depend on the module the block is
+/// processes and builds; it does not depend on the module the block is
 /// declared in. Components, tables, relations, and types share one name
 /// tree: no two of them have the same name, and no name is both an item and
 /// a namespace.
@@ -28,9 +28,10 @@
 ///
 /// A table declares its row type: a structure with one field per declared
 /// field, none zero-sized. A table without fields records only which ids it
-/// holds.
+/// holds. `#[alias(old_name)]` on a field keeps a former field name matching
+/// it when data saved under an older row is loaded.
 ///
-/// The table's view, `TableDef::Ref` or `TableDef::Mut`, has `len`,
+/// The table's view, `TableRow::Ref` or `TableRow::Mut`, has `len`,
 /// `is_empty`, `ids`, the id of each row, and `find(id)`, the row of `id`.
 /// The rest depends on the layout:
 ///
@@ -65,11 +66,25 @@
 /// has edges. Only relating writes it.
 ///
 /// `#[alias(old::Name)]` on a component, table, or relation keeps a former
-/// name resolving to it. A name or alias claimed twice panics when an `Ecs`
+/// name resolving to it. A name or alias claimed twice panics when a schema
 /// is created.
+///
+/// `#[default]` on a component, table, or relation gives it a default value:
+/// the `Default` of the component's data, of the table's row, or of the
+/// relation's payload, which must implement it. The default fills fields
+/// added to the shape when data saved under an older shape is loaded. A
+/// declaration without `#[default]` has no default value.
 #[macro_export]
 macro_rules! schema {
-    (@component [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] $name:ident, $data:ty) => {
+    (@default NoDefault $data:ty) => {
+        ::core::option::Option::None
+    };
+
+    (@default WithDefault $data:ty) => {
+        ::core::option::Option::Some($crate::default_of::<$data> as $crate::DefaultFn)
+    };
+
+    (@component [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$df:ident] $name:ident, $data:ty) => {
         // SAFETY: `KEY` is built by `ComponentKey::new::<D>` for the data type
         // `D` whose `Data` is `Self::Data`.
         unsafe impl $crate::Component for $name {
@@ -81,6 +96,7 @@ macro_rules! schema {
                     &SLOT,
                     ::core::concat!($(::core::stringify!($ns), "::",)+ ::core::stringify!($name)),
                     &[$(::core::concat!(::core::stringify!($af) $(, "::", ::core::stringify!($am))*)),*],
+                    $crate::schema!(@default $df <$data as $crate::DataType>::Data),
                 );
                 #[$crate::__linkme::distributed_slice($crate::COMPONENT_KEYS)]
                 #[linkme(crate = $crate::__linkme)]
@@ -93,57 +109,63 @@ macro_rules! schema {
     (@items [$($ns:ident)::+]) => {};
 
     (@items [$($ns:ident)::+] $($rest:tt)+) => {
-        $crate::schema!(@attrs [$($ns)::+] [] [] [Columns] $($rest)+);
+        $crate::schema!(@attrs [$($ns)::+] [] [] [Columns] [NoDefault] $($rest)+);
     };
 
-    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident]
+    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident] [$df:ident]
         #[alias($first:ident $(:: $more:ident)*)] $($rest:tt)*
     ) => {
-        $crate::schema!(@attrs [$($ns)::+] [$($alias)* [$first $(:: $more)*]] [$($attr)*] [$layout] $($rest)*);
+        $crate::schema!(@attrs [$($ns)::+] [$($alias)* [$first $(:: $more)*]] [$($attr)*] [$layout] [$df] $($rest)*);
     };
 
-    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident]
+    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident] [$df:ident]
         #[alias $($bad:tt)*] $($rest:tt)*
     ) => {
         ::core::compile_error!("xecs: `#[alias(...)]` takes one name, such as `#[alias(old::Name)]`");
     };
 
-    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident]
+    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident] [$df:ident]
         #[rows] $($rest:tt)*
     ) => {
-        $crate::schema!(@attrs [$($ns)::+] [$($alias)*] [$($attr)*] [Rows] $($rest)*);
+        $crate::schema!(@attrs [$($ns)::+] [$($alias)*] [$($attr)*] [Rows] [$df] $($rest)*);
     };
 
-    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident]
+    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident] [$df:ident]
+        #[default] $($rest:tt)*
+    ) => {
+        $crate::schema!(@attrs [$($ns)::+] [$($alias)*] [$($attr)*] [$layout] [WithDefault] $($rest)*);
+    };
+
+    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident] [$df:ident]
         #[$meta:meta] $($rest:tt)*
     ) => {
-        $crate::schema!(@attrs [$($ns)::+] [$($alias)*] [$($attr)* #[$meta]] [$layout] $($rest)*);
+        $crate::schema!(@attrs [$($ns)::+] [$($alias)*] [$($attr)* #[$meta]] [$layout] [$df] $($rest)*);
     };
 
-    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [Rows]
+    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [Rows] [$df:ident]
         $vis:vis component $($rest:tt)*
     ) => {
         ::core::compile_error!("xecs: `#[rows]` applies to tables");
     };
 
-    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [Rows]
+    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [Rows] [$df:ident]
         $vis:vis relation $($rest:tt)*
     ) => {
         ::core::compile_error!("xecs: `#[rows]` applies to tables");
     };
 
-    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [Columns]
+    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [Columns] [$df:ident]
         $vis:vis relation $name:ident { $($props:tt)* }
         $($rest:tt)*
     ) => {
         $crate::schema!(
-            @props [$($ns)::+] [$($alias)*] [$($attr)*] [$vis] $name
+            @props [$($ns)::+] [$($alias)*] [$($attr)*] [$df] [$vis] $name
             [Many] [Many] [Allowed] [Remove] [] $($props)*
         );
         $crate::schema!(@items [$($ns)::+] $($rest)*);
     };
 
-    (@attrs [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [Columns]
+    (@attrs [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [Columns] [$df:ident]
         $vis:vis component $name:ident;
         $($rest:tt)*
     ) => {
@@ -162,11 +184,11 @@ macro_rules! schema {
             const VALUE: Self = $name;
         }
 
-        $crate::schema!(@component [$($ns)::+] [$([$af $(:: $am)*])*] $name, $name);
+        $crate::schema!(@component [$($ns)::+] [$([$af $(:: $am)*])*] [$df] $name, $name);
         $crate::schema!(@items [$($ns)::+] $($rest)*);
     };
 
-    (@attrs [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [Columns]
+    (@attrs [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [Columns] [$df:ident]
         $vis:vis component $name:ident : $data:ty;
         $($rest:tt)*
     ) => {
@@ -174,11 +196,11 @@ macro_rules! schema {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
         $vis struct $name;
 
-        $crate::schema!(@component [$($ns)::+] [$([$af $(:: $am)*])*] $name, $data);
+        $crate::schema!(@component [$($ns)::+] [$([$af $(:: $am)*])*] [$df] $name, $data);
         $crate::schema!(@items [$($ns)::+] $($rest)*);
     };
 
-    (@attrs [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [$layout:ident]
+    (@attrs [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [$layout:ident] [$df:ident]
         $vis:vis table $name:ident;
         $($rest:tt)*
     ) => {
@@ -186,83 +208,83 @@ macro_rules! schema {
         #[derive(Clone, Copy, $crate::Native)]
         $vis struct $name;
 
-        $crate::schema!(@table [$($ns)::+] [$([$af $(:: $am)*])*] Columns $name {});
+        $crate::schema!(@table [$($ns)::+] [$([$af $(:: $am)*])*] [$df] Columns $name {});
         $crate::schema!(@items [$($ns)::+] $($rest)*);
     };
 
-    (@attrs [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [$layout:ident]
-        $vis:vis table $name:ident { $($field:ident : $ty:ty),* $(,)? }
+    (@attrs [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [$layout:ident] [$df:ident]
+        $vis:vis table $name:ident { $($(#[alias($fa:ident)])* $field:ident : $ty:ty),* $(,)? }
         $($rest:tt)*
     ) => {
         $($attr)*
         #[derive(Clone, Copy, $crate::Native)]
         $vis struct $name {
-            $(#[native(with = $ty)] pub $field: <$ty as $crate::DataType>::Data,)*
+            $($(#[native(alias = $fa)])* #[native(with = $ty)] pub $field: <$ty as $crate::DataType>::Data,)*
         }
 
-        $crate::schema!(@table [$($ns)::+] [$([$af $(:: $am)*])*] $layout $name { $($field: $ty),* });
+        $crate::schema!(@table [$($ns)::+] [$([$af $(:: $am)*])*] [$df] $layout $name { $($field: $ty),* });
         $crate::schema!(@items [$($ns)::+] $($rest)*);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
         targets: one $(, $($rest:tt)*)?
     ) => {
-        $crate::schema!(@props $ns $al $at $vis $name [One] [$s] [$c] [$d] [$($p)?] $($($rest)*)?);
+        $crate::schema!(@props $ns $al $at $df $vis $name [One] [$s] [$c] [$d] [$($p)?] $($($rest)*)?);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
         targets: many $(, $($rest:tt)*)?
     ) => {
-        $crate::schema!(@props $ns $al $at $vis $name [Many] [$s] [$c] [$d] [$($p)?] $($($rest)*)?);
+        $crate::schema!(@props $ns $al $at $df $vis $name [Many] [$s] [$c] [$d] [$($p)?] $($($rest)*)?);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
         sources: one $(, $($rest:tt)*)?
     ) => {
-        $crate::schema!(@props $ns $al $at $vis $name [$t] [One] [$c] [$d] [$($p)?] $($($rest)*)?);
+        $crate::schema!(@props $ns $al $at $df $vis $name [$t] [One] [$c] [$d] [$($p)?] $($($rest)*)?);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
         sources: many $(, $($rest:tt)*)?
     ) => {
-        $crate::schema!(@props $ns $al $at $vis $name [$t] [Many] [$c] [$d] [$($p)?] $($($rest)*)?);
+        $crate::schema!(@props $ns $al $at $df $vis $name [$t] [Many] [$c] [$d] [$($p)?] $($($rest)*)?);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
         cycles: allowed $(, $($rest:tt)*)?
     ) => {
-        $crate::schema!(@props $ns $al $at $vis $name [$t] [$s] [Allowed] [$d] [$($p)?] $($($rest)*)?);
+        $crate::schema!(@props $ns $al $at $df $vis $name [$t] [$s] [Allowed] [$d] [$($p)?] $($($rest)*)?);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
         cycles: forbidden $(, $($rest:tt)*)?
     ) => {
-        $crate::schema!(@props $ns $al $at $vis $name [$t] [$s] [Forbidden] [$d] [$($p)?] $($($rest)*)?);
+        $crate::schema!(@props $ns $al $at $df $vis $name [$t] [$s] [Forbidden] [$d] [$($p)?] $($($rest)*)?);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
         on_target_delete: remove $(, $($rest:tt)*)?
     ) => {
-        $crate::schema!(@props $ns $al $at $vis $name [$t] [$s] [$c] [Remove] [$($p)?] $($($rest)*)?);
+        $crate::schema!(@props $ns $al $at $df $vis $name [$t] [$s] [$c] [Remove] [$($p)?] $($($rest)*)?);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
         on_target_delete: delete $(, $($rest:tt)*)?
     ) => {
-        $crate::schema!(@props $ns $al $at $vis $name [$t] [$s] [$c] [Delete] [$($p)?] $($($rest)*)?);
+        $crate::schema!(@props $ns $al $at $df $vis $name [$t] [$s] [$c] [Delete] [$($p)?] $($($rest)*)?);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
         payload: $payload:ty $(, $($rest:tt)*)?
     ) => {
-        $crate::schema!(@props $ns $al $at $vis $name [$t] [$s] [$c] [$d] [$payload] $($($rest)*)?);
+        $crate::schema!(@props $ns $al $at $df $vis $name [$t] [$s] [$c] [$d] [$payload] $($($rest)*)?);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]) => {
-        $crate::schema!(@relation $ns $al $at $vis $name [$t] [$s] [$c] [$d] [$($p)?]);
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]) => {
+        $crate::schema!(@relation $ns $al $at $df $vis $name [$t] [$s] [$c] [$d] [$($p)?]);
     };
 
-    (@props $ns:tt $al:tt $at:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?] $($bad:tt)*) => {
+    (@props $ns:tt $al:tt $at:tt $df:tt $vis:tt $name:ident [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?] $($bad:tt)*) => {
         ::core::compile_error!(
             "xecs: a relation's properties are `targets: one | many`, `sources: one | many`, `cycles: allowed | forbidden`, `on_target_delete: remove | delete`, and `payload: DataType`"
         );
@@ -284,7 +306,7 @@ macro_rules! schema {
         $name
     };
 
-    (@relation [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [$vis:vis] $name:ident
+    (@relation [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$($attr:tt)*] [$df:ident] [$vis:vis] $name:ident
         [$t:ident] [$s:ident] [$c:ident] [$d:ident] [$($p:ty)?]
     ) => {
         $($attr)*
@@ -298,17 +320,18 @@ macro_rules! schema {
             const SHAPE: &'static $crate::Shape = <() as $crate::Native>::SHAPE;
         }
 
-        // SAFETY: `KEY` is built by `ComponentKey::new_managed::<D>` for the
-        // data type `D` whose `Data` is `Self::Data`.
+        // SAFETY: `KEY` is built by `ComponentKey::edges::<D>` for the data
+        // type `D` whose `Data` is `Self::Data`.
         unsafe impl $crate::Component for $name {
             type Data = <$crate::schema!(@edge $t $name [$($p)?]) as $crate::DataType>::Data;
             #[doc(hidden)]
             const KEY: &'static $crate::ComponentKey = {
                 static SLOT: $crate::KeySlot = $crate::KeySlot::new();
-                static KEY: $crate::ComponentKey = $crate::ComponentKey::new_managed::<$crate::schema!(@edge $t $name [$($p)?])>(
+                static KEY: $crate::ComponentKey = $crate::ComponentKey::edges::<$crate::schema!(@edge $t $name [$($p)?])>(
                     &SLOT,
                     ::core::concat!($(::core::stringify!($ns), "::",)+ ::core::stringify!($name)),
                     &[$(::core::concat!(::core::stringify!($af) $(, "::", ::core::stringify!($am))*)),*],
+                    <$name as $crate::Relation>::DEF,
                 );
                 #[$crate::__linkme::distributed_slice($crate::COMPONENT_KEYS)]
                 #[linkme(crate = $crate::__linkme)]
@@ -317,12 +340,23 @@ macro_rules! schema {
             };
         }
 
-        // SAFETY: `RELATION` is in `RELATION_KEYS`, with `Self::KEY` as its
-        // component, and the payload data type's `Data`, `SHAPE`, and
-        // `EdgeOf` shape as its payload, payload shape, and edge shape.
-        // `Data` follows the number of targets per source.
+        // SAFETY: `DEF` has the layout of `Payload` as its payload's, and
+        // `RELATION` is in `RELATION_KEYS`, with `DEF` as its definition and
+        // `Self::KEY` as its component. `Data` follows the number of targets
+        // per source.
         unsafe impl $crate::Relation for $name {
             type Payload = <$crate::schema!(@payload $name $($p)?) as $crate::DataType>::Data;
+
+            const DEF: $crate::RelationDef = $crate::RelationDef {
+                desc: $crate::RelationDesc {
+                    targets: $crate::Arity::$t,
+                    sources: $crate::Arity::$s,
+                    cycles: $crate::Cycles::$c,
+                    on_target_delete: $crate::OnDelete::$d,
+                },
+                payload: ::core::alloc::Layout::new::<<$name as $crate::Relation>::Payload>(),
+            };
+
             #[doc(hidden)]
             const RELATION: &'static $crate::RelationKey = {
                 static SLOT: $crate::KeySlot = $crate::KeySlot::new();
@@ -330,14 +364,9 @@ macro_rules! schema {
                     &SLOT,
                     ::core::concat!($(::core::stringify!($ns), "::",)+ ::core::stringify!($name)),
                     &[$(::core::concat!(::core::stringify!($af) $(, "::", ::core::stringify!($am))*)),*],
-                    $crate::RelationDesc {
-                        targets: $crate::Arity::$t,
-                        sources: $crate::Arity::$s,
-                        cycles: $crate::Cycles::$c,
-                        on_target_delete: $crate::OnDelete::$d,
-                    },
+                    <$name as $crate::Relation>::DEF,
                     <$crate::schema!(@payload $name $($p)?) as $crate::DataType>::SHAPE,
-                    <$crate::EdgeOf<$crate::schema!(@payload $name $($p)?)> as $crate::DataType>::SHAPE,
+                    $crate::schema!(@default $df <$name as $crate::Relation>::Payload),
                     <$name as $crate::Component>::KEY,
                 );
                 #[$crate::__linkme::distributed_slice($crate::RELATION_KEYS)]
@@ -348,14 +377,22 @@ macro_rules! schema {
         }
     };
 
-    (@key [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] $layout:ident $name:ident) => {{
+    (@key [$($ns:ident)::+] [$([$af:ident $(:: $am:ident)*])*] [$df:ident] $layout:ident $name:ident { $($field:ident : $ty:ty),* }) => {{
         static SLOT: $crate::KeySlot = $crate::KeySlot::new();
         static KEY: $crate::TableKey = $crate::TableKey::new(
             &SLOT,
             ::core::concat!($(::core::stringify!($ns), "::",)+ ::core::stringify!($name)),
             &[$(::core::concat!(::core::stringify!($af) $(, "::", ::core::stringify!($am))*)),*],
+            $crate::TableDef {
+                row: ::core::alloc::Layout::new::<$name>(),
+                fields: &[$($crate::FieldDef::new(
+                    ::core::mem::offset_of!($name, $field),
+                    ::core::alloc::Layout::new::<<$ty as $crate::DataType>::Data>(),
+                )),*],
+                storage: $crate::RowStorage::$layout,
+            },
             <$name as $crate::Native>::SHAPE,
-            $crate::TableLayout::$layout,
+            $crate::schema!(@default $df $name),
         );
         #[$crate::__linkme::distributed_slice($crate::TABLE_KEYS)]
         #[linkme(crate = $crate::__linkme)]
@@ -439,13 +476,11 @@ macro_rules! schema {
         }
     };
 
-    (@table [$($ns:ident)::+] [$($alias:tt)*] Rows $name:ident {}) => {
-        $crate::schema!(@table [$($ns)::+] [$($alias)*] Columns $name {});
+    (@table [$($ns:ident)::+] [$($alias:tt)*] [$df:ident] Rows $name:ident {}) => {
+        $crate::schema!(@table [$($ns)::+] [$($alias)*] [$df] Columns $name {});
     };
 
-    (@table [$($ns:ident)::+] [$($alias:tt)*] Columns $name:ident { $($field:ident : $ty:ty),* }) => {
-        const _: () = $crate::assert_columns(<$name as $crate::Native>::SHAPE);
-
+    (@table [$($ns:ident)::+] [$($alias:tt)*] [$df:ident] Columns $name:ident { $($field:ident : $ty:ty),* }) => {
         const _: () = {
             /// The table, read-only: a field per column, indexed by row.
             #[derive(Clone, Copy)]
@@ -468,17 +503,16 @@ macro_rules! schema {
                 $crate::schema!(@columns $name { $($field: $ty),* });
             }
 
-            // SAFETY: the derived shape lists every field in declaration
-            // order, `assert_columns` checks that none is zero-sized, `KEY`
-            // carries that shape and the column layout, and every view takes
+            // SAFETY: `KEY`'s definition lists every field in declaration
+            // order at its offset with its layout, and every view takes
             // column `i` as field `i`.
-            unsafe impl $crate::TableDef for $name {
+            unsafe impl $crate::TableRow for $name {
                 type Ref<'a> = Ref<'a>;
                 type Mut<'a> = Mut<'a>;
 
                 #[doc(hidden)]
                 const KEY: &'static $crate::TableKey =
-                    $crate::schema!(@key [$($ns)::+] [$($alias)*] Columns $name);
+                    $crate::schema!(@key [$($ns)::+] [$($alias)*] [$df] Columns $name { $($field: $ty),* });
 
                 #[allow(unused_mut, unused_variables, unused_assignments)]
                 unsafe fn view<'a>(data: &'a $crate::TableData, index: $crate::RowIndex<'a>) -> Ref<'a> {
@@ -509,9 +543,7 @@ macro_rules! schema {
         };
     };
 
-    (@table [$($ns:ident)::+] [$($alias:tt)*] Rows $name:ident { $($field:ident : $ty:ty),+ }) => {
-        const _: () = $crate::assert_columns(<$name as $crate::Native>::SHAPE);
-
+    (@table [$($ns:ident)::+] [$($alias:tt)*] [$df:ident] Rows $name:ident { $($field:ident : $ty:ty),+ }) => {
         const _: () = {
             /// The table, read-only: a slice of rows.
             #[derive(Clone, Copy)]
@@ -548,16 +580,16 @@ macro_rules! schema {
                 }
             }
 
-            // SAFETY: the derived shape lists every field, `assert_columns`
-            // checks that none is zero-sized, `KEY` carries that shape and
-            // the row layout, and every view takes column 0 as whole rows.
-            unsafe impl $crate::TableDef for $name {
+            // SAFETY: `KEY`'s definition lists every field in declaration
+            // order at its offset with its layout, and every view takes
+            // column 0 as whole rows.
+            unsafe impl $crate::TableRow for $name {
                 type Ref<'a> = Ref<'a>;
                 type Mut<'a> = Mut<'a>;
 
                 #[doc(hidden)]
                 const KEY: &'static $crate::TableKey =
-                    $crate::schema!(@key [$($ns)::+] [$($alias)*] Rows $name);
+                    $crate::schema!(@key [$($ns)::+] [$($alias)*] [$df] Rows $name { $($field: $ty),+ });
 
                 unsafe fn view<'a>(data: &'a $crate::TableData, index: $crate::RowIndex<'a>) -> Ref<'a> {
                     Ref {
@@ -579,7 +611,7 @@ macro_rules! schema {
         };
     };
 
-    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident] $($other:tt)*) => {
+    (@attrs [$($ns:ident)::+] [$($alias:tt)*] [$($attr:tt)*] [$layout:ident] [$df:ident] $($other:tt)*) => {
         ::core::compile_error!(
             "xecs: expected a `component`, `table`, or `relation` declaration; a `schema!` block has one namespace"
         );
@@ -598,7 +630,7 @@ macro_rules! schema {
 ///
 /// ```ignore
 /// set!(pub Listing = (Price, Extent));
-/// ecs.write::<Listing>(id, (price, extent))?;
+/// storage.write::<Listing>(id, (price, extent))?;
 /// ```
 ///
 /// A set naming a component more than once fails to compile.
@@ -624,12 +656,13 @@ macro_rules! set {
 
             #[inline(always)]
             fn id() -> $crate::SetId {
+                static SLOT: $crate::KeySlot = $crate::KeySlot::new();
                 static KEY: $crate::SetKey =
-                    $crate::SetKey::new(<($K0, $($K,)+) as $crate::ComponentTuple>::KEYS);
+                    $crate::SetKey::new(&SLOT, <($K0, $($K,)+) as $crate::ComponentTuple>::KEYS);
                 #[$crate::__linkme::distributed_slice($crate::SET_KEYS)]
                 #[linkme(crate = $crate::__linkme)]
                 static ENTRY: &'static $crate::SetKey = &KEY;
-                $crate::SetId::of_static(&KEY)
+                KEY.id()
             }
         }
     };
@@ -650,44 +683,44 @@ macro_rules! __value {
 /// Creates an id holding the listed values, or writes them to an existing
 /// id, adding the components it lacks:
 ///
-/// - `insert!(ecs, { Price: 9.5, Discontinued })` creates an id.
-/// - `insert!(ecs, id, { Price: 9.5, Discontinued })` writes to `id`.
+/// - `insert!(storage, { Price: 9.5, Discontinued })` creates an id.
+/// - `insert!(storage, id, { Price: 9.5, Discontinued })` writes to `id`.
 ///
 /// A tag takes no value. Two or more components are written as one set,
 /// declared at the call site.
 #[macro_export]
 macro_rules! insert {
-    ($ecs:expr, { $K:ty $(: $value:expr)? $(,)? }) => {
-        $ecs.insert::<$K>($crate::__value!($K $(, $value)?))
+    ($storage:expr, { $K:ty $(: $value:expr)? $(,)? }) => {
+        $storage.insert::<$K>($crate::__value!($K $(, $value)?))
     };
 
-    ($ecs:expr, { $($K:ty $(: $value:expr)?),+ $(,)? }) => {{
+    ($storage:expr, { $($K:ty $(: $value:expr)?),+ $(,)? }) => {{
         $crate::set!(__XecsSet = ($($K),+));
-        $ecs.insert::<__XecsSet>(($($crate::__value!($K $(, $value)?),)+))
+        $storage.insert::<__XecsSet>(($($crate::__value!($K $(, $value)?),)+))
     }};
 
-    ($ecs:expr, $id:expr, { $K:ty $(: $value:expr)? $(,)? }) => {
-        $ecs.write::<$K>($id, $crate::__value!($K $(, $value)?))
+    ($storage:expr, $id:expr, { $K:ty $(: $value:expr)? $(,)? }) => {
+        $storage.write::<$K>($id, $crate::__value!($K $(, $value)?))
     };
 
-    ($ecs:expr, $id:expr, { $($K:ty $(: $value:expr)?),+ $(,)? }) => {{
+    ($storage:expr, $id:expr, { $($K:ty $(: $value:expr)?),+ $(,)? }) => {{
         $crate::set!(__XecsSet = ($($K),+));
-        $ecs.write::<__XecsSet>($id, ($($crate::__value!($K $(, $value)?),)+))
+        $storage.write::<__XecsSet>($id, ($($crate::__value!($K $(, $value)?),)+))
     }};
 }
 
 /// Removes the listed components from an id, ignoring any it lacks:
-/// `remove!(ecs, id, { Price, Discontinued })`. Two or more components are
+/// `remove!(storage, id, { Price, Discontinued })`. Two or more components are
 /// removed as one set, declared at the call site.
 #[macro_export]
 macro_rules! remove {
-    ($ecs:expr, $id:expr, { $K:ty $(,)? }) => {
-        $ecs.remove::<$K>($id)
+    ($storage:expr, $id:expr, { $K:ty $(,)? }) => {
+        $storage.remove::<$K>($id)
     };
 
-    ($ecs:expr, $id:expr, { $($K:ty),+ $(,)? }) => {{
+    ($storage:expr, $id:expr, { $($K:ty),+ $(,)? }) => {{
         $crate::set!(__XecsSet = ($($K),+));
-        $ecs.remove::<__XecsSet>($id)
+        $storage.remove::<__XecsSet>($id)
     }};
 }
 
@@ -699,7 +732,7 @@ macro_rules! remove {
 ///     namespace game::math;
 ///
 ///     pub Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
-///     pub Transform = foreign::Transform { pos: Vec3, scale: f32 };
+///     pub Transform = foreign::Transform { pos: Vec3, #[alias(size)] scale: f32 };
 /// }
 /// ```
 ///
@@ -708,13 +741,16 @@ macro_rules! remove {
 /// Its path, such as `game::math::Vec3`, names the type in every schema.
 ///
 /// Every field must be listed with the data type standing for its Rust type,
-/// and together the fields must cover every byte of the type.
+/// and together the fields must cover every byte of the type. Tuple fields
+/// are listed by index, as in `0: u32`. `#[alias(old_name)]` on a field keeps
+/// a former field name matching it when data saved under an older shape is
+/// loaded.
 #[macro_export]
 macro_rules! bind {
     (@items [$($ns:ident)::+]) => {};
 
     (@items [$($ns:ident)::+]
-        $(#[$meta:meta])* $vis:vis $name:ident = $target:ty { $($field:tt : $fty:ty),* $(,)? };
+        $(#[$meta:meta])* $vis:vis $name:ident = $target:ty { $($fields:tt)* };
         $($rest:tt)*
     ) => {
         $(#[$meta])*
@@ -724,7 +760,7 @@ macro_rules! bind {
         const _: () = {
             #[allow(dead_code)]
             fn fields_have_declared_types(value: &$target) {
-                $(let _: &<$fty as $crate::DataType>::Data = &value.$field;)*
+                $crate::bind!(@checks value $($fields)*);
             }
         };
 
@@ -736,13 +772,7 @@ macro_rules! bind {
             const SHAPE: &'static $crate::Shape = &$crate::Shape::exact_structure(
                 ::core::mem::size_of::<$target>(),
                 ::core::mem::align_of::<$target>(),
-                &[$(
-                    $crate::shape::Field::new(
-                        ::core::stringify!($field),
-                        ::core::mem::offset_of!($target, $field),
-                        <$fty as $crate::DataType>::SHAPE,
-                    )
-                ),*],
+                $crate::bind!(@fields $target [] [] $($fields)*),
             );
         }
 
@@ -763,6 +793,47 @@ macro_rules! bind {
         ::core::compile_error!("xecs: expected a binding, such as `pub Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };`");
     };
 
+    // One statement per field, checking that the field has the `Data` of its
+    // declared data type. Fields are read one at a time: a field is a `tt`, so
+    // that tuple fields such as `0` are accepted, and a `tt` after a repeated
+    // `#[alias(...)]` cannot be told apart from the attribute's `#`.
+    (@checks $value:ident) => {};
+
+    (@checks $value:ident #[alias($alias:ident)] $($rest:tt)*) => {
+        $crate::bind!(@checks $value $($rest)*);
+    };
+
+    (@checks $value:ident $field:tt : $fty:ty $(, $($rest:tt)*)?) => {
+        let _: &<$fty as $crate::DataType>::Data = &$value.$field;
+        $crate::bind!(@checks $value $($($rest)*)?);
+    };
+
+    // The `shape::Field` list: `[$done]` holds the fields read so far, and
+    // `[$alias]` the aliases given to the next field.
+    (@fields $target:ty [$($done:expr,)*] [$($alias:ident)*]) => {
+        &[$($done,)*]
+    };
+
+    (@fields $target:ty [$($done:expr,)*] [$($alias:ident)*] #[alias($next:ident)] $($rest:tt)*) => {
+        $crate::bind!(@fields $target [$($done,)*] [$($alias)* $next] $($rest)*)
+    };
+
+    (@fields $target:ty [$($done:expr,)*] [$($alias:ident)*] $field:tt : $fty:ty $(, $($rest:tt)*)?) => {
+        $crate::bind!(@fields $target [
+            $($done,)*
+            $crate::shape::Field::new(
+                ::core::stringify!($field),
+                ::core::mem::offset_of!($target, $field),
+                <$fty as $crate::DataType>::SHAPE,
+            )
+            .with_aliases(&[$(::core::stringify!($alias)),*]),
+        ] [] $($($rest)*)?)
+    };
+
+    (@fields $target:ty [$($done:expr,)*] [$($alias:ident)*] $($other:tt)*) => {
+        ::core::compile_error!("xecs: expected a field, such as `x: f32`, optionally after `#[alias(old_name)]`")
+    };
+
     (namespace $($ns:ident)::+; $($items:tt)*) => {
         $crate::bind!(@items [$($ns)::+] $($items)*);
     };
@@ -774,7 +845,7 @@ macro_rules! bind {
 
 macro_rules! declare_id {
     ($name: ident, $prefix: expr) => {
-        /// A non-max 32-bit id for use in registries
+        /// A dense id, never `u32::MAX`.
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr(transparent)]
         pub struct $name(#[doc(hidden)] $crate::utils::NonMaxU32);
@@ -795,14 +866,6 @@ macro_rules! declare_id {
                 }
             }
 
-            /// # Safety
-            /// Caller must ensure that `raw` is not equal to u32::MAX
-            #[inline(always)]
-            #[allow(dead_code)]
-            pub(crate) const unsafe fn new_unchecked(raw: u32) -> Self {
-                Self(unsafe { $crate::utils::NonMaxU32::new_unchecked(raw) })
-            }
-
             #[inline(always)]
             pub const fn raw(self) -> u32 {
                 self.0.get()
@@ -816,6 +879,21 @@ macro_rules! declare_id {
 
             #[inline(always)]
             pub const fn index(self) -> usize {
+                self.raw() as usize
+            }
+        }
+
+        impl $crate::utils::DenseId for $name {
+            #[inline(always)]
+            fn from_index(index: usize) -> ::core::option::Option<Self> {
+                match u32::try_from(index) {
+                    Ok(raw) => Self::from_raw(raw),
+                    Err(_) => None,
+                }
+            }
+
+            #[inline(always)]
+            fn index(self) -> usize {
                 self.raw() as usize
             }
         }

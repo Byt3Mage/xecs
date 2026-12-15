@@ -1,6 +1,6 @@
 use crate::Native;
 
-//// An optional value with a fully defined layout: a `u8` tag, `0` for `None` and
+/// An optional value with a fully defined layout: a `u8` tag, `0` for `None` and
 /// `1` for `Some`, followed by the value.
 ///
 /// Stands in for `Option<T>`, which has no defined layout, as in

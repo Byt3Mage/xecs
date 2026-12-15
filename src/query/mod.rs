@@ -6,9 +6,8 @@ pub mod filter;
 use std::marker::PhantomData;
 
 use crate::{
-    archetypes::ArchetypeId,
-    ecs::Ecs,
     id::{Id, allocator::NotAlive},
+    storage::{ArchetypeId, Storage},
 };
 
 use data::{QueryData, ReadOnlyData, SliceData};
@@ -29,42 +28,31 @@ pub enum GetError {
 /// The caller holds the access `D` reports for `'w`.
 #[inline]
 pub(crate) unsafe fn fetch_one<'w, D: QueryData>(
-    ecs: &'w Ecs,
+    storage: &'w Storage,
     id: Id,
 ) -> Result<D::Value<'w>, GetError> {
-    let r = ecs.ids.row(id)?;
-    let archetype = &ecs.archetypes.list[r.archetype];
+    let r = storage.ids.row(id)?;
+    let archetype = &storage.archetypes[r.archetype];
     let state = D::resolve(archetype).ok_or(GetError::NoMatch)?;
     // SAFETY:
     // - `state` was resolved for `id`'s archetype, and `r.row` is its row.
     // - the caller holds `D`'s access.
-    Ok(unsafe { D::fetch_row(D::fetch(state, ecs, archetype), r.row as usize) })
+    Ok(unsafe { D::fetch_row(D::fetch(state, storage, archetype), r.row as usize) })
 }
 
 /// Error returned when fetching one id from a query fails.
 #[derive(Debug, thiserror::Error)]
 pub enum QueryGetError {
     #[error(transparent)]
-    EcsMismatch(#[from] EcsMismatch),
+    StorageMismatch(#[from] StorageMismatch),
     #[error(transparent)]
-    NotAlive(#[from] NotAlive),
-    #[error("id does not match the query")]
-    NoMatch,
+    GetFailed(#[from] GetError),
 }
 
-impl From<GetError> for QueryGetError {
-    #[inline]
-    fn from(e: GetError) -> Self {
-        match e {
-            GetError::NotAlive(e) => Self::NotAlive(e),
-            GetError::NoMatch => Self::NoMatch,
-        }
-    }
-}
-
+/// A query was run against a storage other than the one it was created for.
 #[derive(Debug, thiserror::Error)]
-#[error("ecs mismatch: expected {expected}, got {received}")]
-pub struct EcsMismatch {
+#[error("storage mismatch: expected {expected}, got {received}")]
+pub struct StorageMismatch {
     pub expected: u32,
     pub received: u32,
 }
@@ -73,10 +61,12 @@ pub struct EcsMismatch {
 /// `D` and `F`. A `D` that writes something it also reads or writes elsewhere
 /// fails to compile.
 ///
-/// The query does not borrow the [`Ecs`]; it is passed to each run. Archetypes
-/// are never removed, so each run only checks archetypes created since the last.
+/// The query does not borrow the [`Storage`]; it is passed to each run, as
+/// a `Storage` or anything holding one, such as a `Database`. Archetypes are
+/// never removed, so each run only checks archetypes created since the
+/// last.
 pub struct Query<D: QueryData, F: QueryFilter = ()> {
-    ecs_id: u32,
+    storage_id: u32,
     /// Every matched archetype, with the state `D` resolved for it.
     matched: Vec<(ArchetypeId, D::State)>,
     /// For each checked archetype, its index in `matched` if it matched.
@@ -85,11 +75,12 @@ pub struct Query<D: QueryData, F: QueryFilter = ()> {
 }
 
 impl<D: QueryData, F: QueryFilter> Query<D, F> {
-    /// Creates an empty query for `ecs`.
-    pub fn new(ecs: &Ecs) -> Self {
+    /// Creates an empty query for `storage`.
+    pub fn new(storage: &(impl AsRef<Storage> + ?Sized)) -> Self {
         const { access::check(&D::ACCESS) };
+        let storage = storage.as_ref();
         Self {
-            ecs_id: ecs.ecs_id(),
+            storage_id: storage.storage_id(),
             matched: vec![],
             slots: vec![],
             marker: PhantomData,
@@ -97,18 +88,18 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     }
 
     /// Checks every archetype created since the last update.
-    fn update(&mut self, ecs: &Ecs) -> Result<(), EcsMismatch> {
-        if self.ecs_id != ecs.ecs_id() {
-            return Err(EcsMismatch {
-                expected: self.ecs_id,
-                received: ecs.ecs_id(),
+    fn update(&mut self, storage: &Storage) -> Result<(), StorageMismatch> {
+        if self.storage_id != storage.storage_id() {
+            return Err(StorageMismatch {
+                expected: self.storage_id,
+                received: storage.storage_id(),
             });
         }
 
-        let archetypes = &ecs.archetypes.list;
+        let archetypes = &storage.archetypes;
         let seen = self.slots.len();
 
-        ecs.archetypes.ids(seen).for_each(|id| {
+        archetypes.ids_from(seen).for_each(|id| {
             let archetype = &archetypes[id];
             let slot = if F::matches(archetype) {
                 D::resolve(archetype).map(|state| {
@@ -129,9 +120,9 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     ///
     /// # Safety
     /// The caller holds the access `D` reports for `'w`.
-    unsafe fn run<'w>(&self, ecs: &'w Ecs, mut f: impl FnMut(D::Value<'w>)) {
+    unsafe fn run<'w>(&self, storage: &'w Storage, mut f: impl FnMut(D::Value<'w>)) {
         for &(id, state) in &self.matched {
-            let archetype = &ecs.archetypes.list[id];
+            let archetype = &storage.archetypes[id];
             let len = archetype.num_rows() as usize;
 
             if len == 0 {
@@ -139,7 +130,7 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
             }
 
             // SAFETY: `state` was resolved for this archetype.
-            let fetch = unsafe { D::fetch(state, ecs, archetype) };
+            let fetch = unsafe { D::fetch(state, storage, archetype) };
 
             for row in 0..len {
                 // SAFETY:
@@ -155,12 +146,12 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     ///
     /// # Safety
     /// The caller holds the access `D` reports for `'w`.
-    unsafe fn run_archetypes<'w>(&self, ecs: &'w Ecs, mut f: impl FnMut(D::Slice<'w>))
+    unsafe fn run_archetypes<'w>(&self, storage: &'w Storage, mut f: impl FnMut(D::Slice<'w>))
     where
         D: SliceData,
     {
         for &(id, state) in &self.matched {
-            let archetype = &ecs.archetypes.list[id];
+            let archetype = &storage.archetypes[id];
             let len = archetype.num_rows() as usize;
 
             if len == 0 {
@@ -171,7 +162,7 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
             // - `state` was resolved for this archetype
             // - `len` is its row count
             // - caller holds `D`'s access
-            f(unsafe { D::slice(D::fetch(state, ecs, archetype), len) });
+            f(unsafe { D::slice(D::fetch(state, storage, archetype), len) });
         }
     }
 
@@ -179,59 +170,66 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     ///
     /// # Safety
     /// The caller holds the access `D` reports for `'w`, and this query was
-    /// updated against `ecs`.
-    unsafe fn get_row<'w>(&self, ecs: &'w Ecs, id: Id) -> Result<D::Value<'w>, GetError> {
-        let r = ecs.ids.row(id)?;
+    /// updated against `storage`.
+    unsafe fn get_row<'w>(&self, storage: &'w Storage, id: Id) -> Result<D::Value<'w>, GetError> {
+        let r = storage.ids.row(id)?;
         let idx = r.archetype.index();
         let Some(Some(slot)) = self.slots.get(idx) else {
             return Err(GetError::NoMatch);
         };
         let (aid, state) = self.matched[*slot as usize];
-        let archetype = &ecs.archetypes.list[aid];
+        let archetype = &storage.archetypes[aid];
         // SAFETY:
         // - `state` was resolved for this archetype,
         // - `r.row` is a live row
         // - caller holds `D`'s access.
-        Ok(unsafe { D::fetch_row(D::fetch(state, ecs, archetype), r.row as usize) })
+        Ok(unsafe { D::fetch_row(D::fetch(state, storage, archetype), r.row as usize) })
     }
 
     /// Calls `f` with the item of every matched row. Each item lives for
     /// one call.
     pub fn each(
         &mut self,
-        ecs: &mut Ecs,
+        storage: &mut (impl AsMut<Storage> + ?Sized),
         f: impl for<'r> FnMut(D::Value<'r>),
-    ) -> Result<(), EcsMismatch> {
-        self.update(ecs)?;
-        // SAFETY: `ecs` is borrowed uniquely, and each item is used only
+    ) -> Result<(), StorageMismatch> {
+        let storage = storage.as_mut();
+        self.update(storage)?;
+        // SAFETY: `storage` is borrowed uniquely, and each item is used only
         // until the next is produced.
-        unsafe { self.run(ecs, f) };
+        unsafe { self.run(storage, f) };
         Ok(())
     }
 
     /// Calls `f` with the item of every matched row, through a shared borrow.
-    pub fn read<'w>(&mut self, ecs: &'w Ecs, f: impl FnMut(D::Value<'w>)) -> Result<(), EcsMismatch>
+    pub fn read<'w>(
+        &mut self,
+        storage: &'w (impl AsRef<Storage> + ?Sized),
+        f: impl FnMut(D::Value<'w>),
+    ) -> Result<(), StorageMismatch>
     where
         D: ReadOnlyData,
     {
-        self.update(ecs)?;
+        let storage = storage.as_ref();
+        self.update(storage)?;
         // SAFETY: `D` only reads.
-        unsafe { self.run(ecs, f) };
+        unsafe { self.run(storage, f) };
         Ok(())
     }
 
     /// Calls `f` with the column slices of every non-empty matched archetype.
     pub fn each_archetype<'w>(
         &mut self,
-        ecs: &'w mut Ecs,
+        storage: &'w mut (impl AsMut<Storage> + ?Sized),
         f: impl FnMut(D::Slice<'w>),
-    ) -> Result<(), EcsMismatch>
+    ) -> Result<(), StorageMismatch>
     where
         D: SliceData,
     {
-        self.update(ecs)?;
-        // SAFETY: `ecs` is borrowed uniquely for `'w`.
-        unsafe { self.run_archetypes(ecs, f) };
+        let storage = storage.as_mut();
+        self.update(storage)?;
+        // SAFETY: `storage` is borrowed uniquely for `'w`.
+        unsafe { self.run_archetypes(storage, f) };
         Ok(())
     }
 
@@ -239,32 +237,43 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     /// through a shared borrow.
     pub fn read_archetype<'w>(
         &mut self,
-        ecs: &'w Ecs,
+        storage: &'w (impl AsRef<Storage> + ?Sized),
         f: impl FnMut(D::Slice<'w>),
-    ) -> Result<(), EcsMismatch>
+    ) -> Result<(), StorageMismatch>
     where
         D: SliceData + ReadOnlyData,
     {
-        self.update(ecs)?;
+        let storage = storage.as_ref();
+        self.update(storage)?;
         // SAFETY: `D` only reads.
-        unsafe { self.run_archetypes(ecs, f) };
+        unsafe { self.run_archetypes(storage, f) };
         Ok(())
     }
 
     /// The item of `id`, through a shared borrow.
-    pub fn get<'w>(&mut self, ecs: &'w Ecs, id: Id) -> Result<D::Value<'w>, QueryGetError>
+    pub fn get<'w>(
+        &mut self,
+        storage: &'w (impl AsRef<Storage> + ?Sized),
+        id: Id,
+    ) -> Result<D::Value<'w>, QueryGetError>
     where
         D: ReadOnlyData,
     {
-        self.update(ecs)?;
+        let storage = storage.as_ref();
+        self.update(storage)?;
         // SAFETY: `D` only reads, and the query was just updated.
-        Ok(unsafe { self.get_row(ecs, id)? })
+        Ok(unsafe { self.get_row(storage, id)? })
     }
 
     /// The value of `id`.
-    pub fn get_mut<'w>(&mut self, ecs: &'w mut Ecs, id: Id) -> Result<D::Value<'w>, QueryGetError> {
-        self.update(ecs)?;
-        // SAFETY: `ecs` is borrowed uniquely for `'w`, and the query was just updated.
-        Ok(unsafe { self.get_row(ecs, id)? })
+    pub fn get_mut<'w>(
+        &mut self,
+        storage: &'w mut (impl AsMut<Storage> + ?Sized),
+        id: Id,
+    ) -> Result<D::Value<'w>, QueryGetError> {
+        let storage = storage.as_mut();
+        self.update(storage)?;
+        // SAFETY: `storage` is borrowed uniquely for `'w`, and the query was just updated.
+        Ok(unsafe { self.get_row(storage, id)? })
     }
 }

@@ -68,9 +68,8 @@ fn register(input: &DeriveInput, path: &syn::Path) -> Result<TokenStream> {
         .join("::");
     Ok(quote! {
         const _: () = {
-            static SLOT: ::xecs::KeySlot = ::xecs::KeySlot::new();
             static KEY: ::xecs::TypeKey =
-                ::xecs::TypeKey::new(&SLOT, #path, <#name as ::xecs::Native>::SHAPE);
+                ::xecs::TypeKey::new(#path, <#name as ::xecs::Native>::SHAPE);
             #[::xecs::__linkme::distributed_slice(::xecs::TYPE_KEYS)]
             #[linkme(crate = ::xecs::__linkme)]
             static ENTRY: &'static ::xecs::TypeKey = &KEY;
@@ -98,10 +97,14 @@ fn derive_struct(input: &DeriveInput, data: &DataStruct) -> Result<TokenStream> 
         .map(|(i, field)| {
             let label = field_label(field, i);
             let member = field_member(field, i);
-            let shape = bounds.field_shape(field)?;
-            Ok(quote! {
-                ::xecs::shape::Field::new(#label, ::core::mem::offset_of!(Self, #member), #shape)
-            })
+            let attrs = field_attrs(field)?;
+            let shape = bounds.field_shape(field, attrs.with.as_ref());
+            Ok(shape_field(
+                &label,
+                quote!(::core::mem::offset_of!(Self, #member)),
+                shape,
+                &attrs.aliases,
+            ))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -194,7 +197,8 @@ fn derive_enum(input: &DeriveInput, data: &DataEnum) -> Result<TokenStream> {
             .map(|(i, field)| {
                 let label = field_label(field, i);
                 let index = Index::from(first + i);
-                let shape = bounds.field_shape(field)?;
+                let attrs = field_attrs(field)?;
+                let shape = bounds.field_shape(field, attrs.with.as_ref());
                 let offset = if repr.c {
                     quote! {
                         ::core::mem::offset_of!(__XecsMirror #ty_generics, payload)
@@ -203,12 +207,18 @@ fn derive_enum(input: &DeriveInput, data: &DataEnum) -> Result<TokenStream> {
                 } else {
                     quote!(::core::mem::offset_of!(#mirror #ty_generics, #index))
                 };
-                Ok(quote!(::xecs::shape::Field::new(#label, (#offset), #shape)))
+                Ok(shape_field(
+                    &label,
+                    quote!((#offset)),
+                    shape,
+                    &attrs.aliases,
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
 
         let label = variant.ident.to_string();
-        variants.push(quote!(::xecs::shape::Variant::new(#label, #value, &[#(#fields),*])));
+        let shape_variant = quote!(::xecs::shape::Variant::new(#label, #value, &[#(#fields),*]));
+        variants.push(with_aliases(shape_variant, &variant_aliases(variant)?));
     }
 
     let layout = if repr.c {
@@ -284,12 +294,12 @@ impl Bounds {
         }
     }
 
-    /// The shape of `field`'s type: from the data type named by
+    /// The shape of `field`'s type: from the data type `with` named by
     /// `#[native(with = D)]` when given, otherwise from the type's own
     /// `Native` impl.
-    fn field_shape(&mut self, field: &syn::Field) -> Result<TokenStream> {
+    fn field_shape(&mut self, field: &syn::Field, with: Option<&Type>) -> TokenStream {
         let ty = &field.ty;
-        Ok(match data_type(field)? {
+        match with {
             Some(with) => {
                 if self.generic {
                     self.where_clause
@@ -313,7 +323,7 @@ impl Bounds {
                 }
                 quote!(<#ty as ::xecs::Native>::SHAPE)
             }
-        })
+        }
     }
 }
 
@@ -336,22 +346,77 @@ fn field_member(field: &syn::Field, index: usize) -> TokenStream {
     }
 }
 
-/// The data type named by `#[native(with = D)]` on `field`, if any.
-fn data_type(field: &syn::Field) -> Result<Option<Type>> {
-    let mut with = None;
+/// What `#[native(...)]` says of a field.
+struct FieldAttrs {
+    /// The data type named by `with = D`, if any.
+    with: Option<Type>,
+    /// The former names given by `alias = name`, in order.
+    aliases: Vec<String>,
+}
+
+fn field_attrs(field: &syn::Field) -> Result<FieldAttrs> {
+    let mut attrs = FieldAttrs {
+        with: None,
+        aliases: Vec::new(),
+    };
     for attr in field.attrs.iter().filter(|a| a.path().is_ident("native")) {
         attr.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("with") {
-                return Err(meta.error("xecs: expected `with = DataType`"));
+            if meta.path.is_ident("with") {
+                if attrs.with.is_some() {
+                    return Err(meta.error("xecs: `with` is given more than once"));
+                }
+                attrs.with = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("alias") {
+                let alias: Ident = meta.value()?.parse()?;
+                attrs.aliases.push(alias.to_string());
+                Ok(())
+            } else {
+                Err(meta.error("xecs: expected `with = DataType` or `alias = name`"))
             }
-            if with.is_some() {
-                return Err(meta.error("xecs: `with` is given more than once"));
+        })?;
+    }
+    Ok(attrs)
+}
+
+/// The former names given by `#[native(alias = name)]` on `variant`, in
+/// order.
+fn variant_aliases(variant: &syn::Variant) -> Result<Vec<String>> {
+    let mut aliases = Vec::new();
+    for attr in variant.attrs.iter().filter(|a| a.path().is_ident("native")) {
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("alias") {
+                return Err(meta.error("xecs: expected `alias = name`"));
             }
-            with = Some(meta.value()?.parse()?);
+            let alias: Ident = meta.value()?.parse()?;
+            aliases.push(alias.to_string());
             Ok(())
         })?;
     }
-    Ok(with)
+    Ok(aliases)
+}
+
+/// A `shape::Field` named `label` at `offset`, with `shape` and `aliases`.
+fn shape_field(
+    label: &str,
+    offset: TokenStream,
+    shape: TokenStream,
+    aliases: &[String],
+) -> TokenStream {
+    with_aliases(
+        quote!(::xecs::shape::Field::new(#label, #offset, #shape)),
+        aliases,
+    )
+}
+
+/// `item`, a `shape::Field` or `shape::Variant`, also answering to
+/// `aliases`.
+fn with_aliases(item: TokenStream, aliases: &[String]) -> TokenStream {
+    if aliases.is_empty() {
+        item
+    } else {
+        quote!(#item.with_aliases(&[#(#aliases),*]))
+    }
 }
 
 /// The parts of a type's `#[repr(...)]` attributes that decide its layout.

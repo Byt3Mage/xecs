@@ -1,6 +1,6 @@
 use std::{fmt, ops::Deref};
 
-use crate::{Native, Shape};
+use crate::schema::{Native, Shape};
 
 /// Text could not become a `Str`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

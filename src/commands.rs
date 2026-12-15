@@ -1,10 +1,13 @@
 use std::mem::{self, size_of};
 
-use crate::{Ecs, Id, IdsExhausted, Relation, SetDef, TableDef, ValuesOf};
+use crate::{
+    id::{Id, allocator::IdsExhausted},
+    storage::{Relation, SetDef, Storage, TableRow, ValuesOf},
+};
 
-/// Applies one command to `ecs`: the id it acts on and its payload, read
+/// Applies one command to a storage: the id it acts on and its payload, read
 /// unaligned. Returns whether the command did anything.
-type ApplyFn = unsafe fn(&mut Ecs, Id, *const u8) -> bool;
+type ApplyFn = unsafe fn(&mut Storage, Id, *const u8) -> bool;
 
 /// One recorded command, followed in the buffer by `len` payload bytes.
 #[derive(Clone, Copy)]
@@ -34,18 +37,22 @@ impl CommandBuffer {
         self.bytes.is_empty()
     }
 
-    /// Records into this buffer, reserving the ids it creates from `ecs`.
+    /// Records into this buffer, reserving the ids it creates from `storage`.
     #[inline]
-    pub fn record<'a>(&'a mut self, ecs: &'a Ecs) -> Commands<'a> {
-        Commands { ecs, buf: self }
+    pub fn record<'a>(&'a mut self, storage: &'a (impl AsRef<Storage> + ?Sized)) -> Commands<'a> {
+        Commands {
+            storage: storage.as_ref(),
+            buf: self,
+        }
     }
 
-    /// Applies every command to `ecs`, in the order recorded, and empties
+    /// Applies every command to `storage`, in the order recorded, and empties
     /// the buffer. A command whose ids are not alive when it is applied, or
     /// whose relating fails, does nothing. Returns how many commands did
     /// nothing.
-    pub fn apply(&mut self, ecs: &mut Ecs) -> usize {
-        ecs.settle();
+    pub fn apply(&mut self, storage: &mut (impl AsMut<Storage> + ?Sized)) -> usize {
+        let storage = storage.as_mut();
+        storage.settle();
 
         let bytes = mem::take(&mut self.bytes);
         let mut skipped = 0;
@@ -58,7 +65,7 @@ impl CommandBuffer {
                 let start = bytes.as_ptr().add(at);
                 let header = start.cast::<Header>().read_unaligned();
                 let payload = start.add(size_of::<Header>());
-                skipped += !(header.apply)(ecs, header.id, payload) as usize;
+                skipped += !(header.apply)(storage, header.id, payload) as usize;
                 at += size_of::<Header>() + (header.len as usize);
             }
         }
@@ -95,10 +102,10 @@ impl CommandBuffer {
 }
 
 /// Records commands into a [`CommandBuffer`]. An id it creates is reserved
-/// from the `Ecs`, and becomes live, with no components, when ids are next
+/// from the `Storage`, and becomes live, with no components, when ids are next
 /// created or deleted there: when the buffer is applied, at the latest.
 pub struct Commands<'a> {
-    ecs: &'a Ecs,
+    storage: &'a Storage,
     buf: &'a mut CommandBuffer,
 }
 
@@ -106,14 +113,14 @@ impl Commands<'_> {
     /// Reserves an [Id] with no components.
     #[inline]
     pub fn insert_empty(&mut self) -> Result<Id, IdsExhausted> {
-        self.ecs.ids.reserve()
+        self.storage.ids.reserve()
     }
 
     /// Reserves an [Id] and records writing `values`, one per component of
     /// `S`, to it.
     #[inline]
     pub fn insert<S: SetDef>(&mut self, values: ValuesOf<S>) -> Result<Id, IdsExhausted> {
-        let id = self.ecs.ids.reserve()?;
+        let id = self.storage.ids.reserve()?;
         self.write::<S>(id, values);
         Ok(id)
     }
@@ -143,14 +150,14 @@ impl Commands<'_> {
     /// Records putting `row` into `id`'s row of its table, replacing any
     /// row `id` has there.
     #[inline]
-    pub fn put<T: TableDef>(&mut self, id: Id, row: T) {
+    pub fn put<T: TableRow>(&mut self, id: Id, row: T) {
         // SAFETY: `put::<T>` reads its payload as a `T`.
         unsafe { self.buf.push(apply::put::<T>, id, row) };
     }
 
     /// Records removing `id`'s row of table `T`.
     #[inline]
-    pub fn evict<T: TableDef>(&mut self, id: Id) {
+    pub fn evict<T: TableRow>(&mut self, id: Id) {
         // SAFETY: `evict::<T>` reads no payload.
         unsafe { self.buf.push(apply::evict::<T>, id, ()) };
     }
@@ -185,50 +192,68 @@ mod apply {
 
     /// # Safety
     /// `payload` points to a `ValuesOf<S>`.
-    pub(super) unsafe fn write<S: SetDef>(ecs: &mut Ecs, id: Id, payload: *const u8) -> bool {
+    pub(super) unsafe fn write<S: SetDef>(
+        storage: &mut Storage,
+        id: Id,
+        payload: *const u8,
+    ) -> bool {
         // SAFETY: forwarded from the caller.
-        ecs.write::<S>(id, unsafe {
-            payload.cast::<ValuesOf<S>>().read_unaligned()
-        })
-        .is_ok()
+        storage
+            .write::<S>(id, unsafe {
+                payload.cast::<ValuesOf<S>>().read_unaligned()
+            })
+            .is_ok()
     }
 
-    pub(super) unsafe fn remove<S: SetDef>(ecs: &mut Ecs, id: Id, _: *const u8) -> bool {
-        ecs.remove::<S>(id).is_ok()
+    pub(super) unsafe fn remove<S: SetDef>(storage: &mut Storage, id: Id, _: *const u8) -> bool {
+        storage.remove::<S>(id).is_ok()
     }
 
-    pub(super) unsafe fn delete(ecs: &mut Ecs, id: Id, _: *const u8) -> bool {
-        ecs.delete(id).is_ok()
+    pub(super) unsafe fn delete(storage: &mut Storage, id: Id, _: *const u8) -> bool {
+        storage.delete(id).is_ok()
     }
 
     /// # Safety
     /// `payload` points to a `T`.
-    pub(super) unsafe fn put<T: TableDef>(ecs: &mut Ecs, id: Id, payload: *const u8) -> bool {
+    pub(super) unsafe fn put<T: TableRow>(
+        storage: &mut Storage,
+        id: Id,
+        payload: *const u8,
+    ) -> bool {
         // SAFETY: forwarded from the caller.
-        ecs.put(id, unsafe { payload.cast::<T>().read_unaligned() })
+        storage
+            .put(id, unsafe { payload.cast::<T>().read_unaligned() })
             .is_ok()
     }
 
-    pub(super) unsafe fn evict<T: TableDef>(ecs: &mut Ecs, id: Id, _: *const u8) -> bool {
-        ecs.is_alive(id) && {
-            ecs.evict::<T>(id);
+    pub(super) unsafe fn evict<T: TableRow>(storage: &mut Storage, id: Id, _: *const u8) -> bool {
+        storage.is_alive(id) && {
+            storage.evict::<T>(id);
             true
         }
     }
 
     /// # Safety
     /// `payload` points to an `(Id, R::Payload)`.
-    pub(super) unsafe fn relate<R: Relation>(ecs: &mut Ecs, src: Id, payload: *const u8) -> bool {
+    pub(super) unsafe fn relate<R: Relation>(
+        storage: &mut Storage,
+        src: Id,
+        payload: *const u8,
+    ) -> bool {
         // SAFETY: forwarded from the caller.
         let (tgt, payload) = unsafe { payload.cast::<(Id, R::Payload)>().read_unaligned() };
-        ecs.relate_with::<R>(src, tgt, payload).is_ok()
+        storage.relate_with::<R>(src, tgt, payload).is_ok()
     }
 
     /// # Safety
     /// `payload` points to an `Id`.
-    pub(super) unsafe fn unrelate<R: Relation>(ecs: &mut Ecs, src: Id, payload: *const u8) -> bool {
+    pub(super) unsafe fn unrelate<R: Relation>(
+        storage: &mut Storage,
+        src: Id,
+        payload: *const u8,
+    ) -> bool {
         // SAFETY: forwarded from the caller.
         let tgt = unsafe { payload.cast::<Id>().read_unaligned() };
-        ecs.unrelate::<R>(src, tgt).is_ok()
+        storage.unrelate::<R>(src, tgt).is_ok()
     }
 }

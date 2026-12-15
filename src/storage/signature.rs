@@ -1,4 +1,4 @@
-use crate::component::ComponentId;
+use crate::storage::ComponentId;
 
 /// Sorted and deduped list of component ids.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]

@@ -1,4 +1,7 @@
-use crate::{ComponentKey, RelationKey, TableKey, utils::str_eq};
+use crate::{
+    storage::{ComponentKey, RelationKey, TableKey},
+    utils::str_eq,
+};
 
 /// What a query term reads and writes, checked at compile time.
 #[derive(Clone, Copy)]

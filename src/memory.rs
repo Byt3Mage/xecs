@@ -20,12 +20,6 @@ pub struct LayoutOverflow;
 pub struct RowLayout(Layout);
 
 impl RowLayout {
-    #[inline(always)]
-    pub const fn of<T: Copy + 'static>() -> Self {
-        const { assert!(size_of::<T>() > 0, "ZSTs have no row layout") };
-        Self(Layout::new::<T>())
-    }
-
     /// The row layout of `layout`, padded to its alignment, or `None` when
     /// `layout` is zero-sized.
     #[inline]
@@ -37,11 +31,6 @@ impl RowLayout {
     }
 
     #[inline(always)]
-    pub const fn inner(self) -> Layout {
-        self.0
-    }
-
-    #[inline(always)]
     pub const fn size(&self) -> usize {
         self.0.size()
     }
@@ -49,26 +38,6 @@ impl RowLayout {
     #[inline(always)]
     pub const fn align(&self) -> usize {
         self.0.align()
-    }
-
-    #[inline(always)]
-    pub const fn is_zst(&self) -> bool {
-        self.0.size() == 0
-    }
-
-    /// `self` followed by `next`, padded to the combined alignment, and the
-    /// offset of `next`.
-    #[inline(always)]
-    pub const fn extend(&self, next: Layout) -> Result<(Self, usize), LayoutOverflow> {
-        match self.0.extend(next) {
-            Ok((l, off)) => Ok((Self(l.pad_to_align()), off)),
-            Err(_) => Err(LayoutOverflow),
-        }
-    }
-
-    #[inline(always)]
-    pub const fn pad_to_align(&self) -> Self {
-        Self(self.0.pad_to_align())
     }
 
     /// Layout of `n` contiguous rows.
@@ -277,11 +246,6 @@ impl TableData {
     #[inline(always)]
     pub(crate) fn len(&self) -> u32 {
         self.ids.len() as u32
-    }
-
-    #[inline(always)]
-    pub(crate) fn num_cols(&self) -> usize {
-        self.columns.len()
     }
 
     /// Borrow a column by index.

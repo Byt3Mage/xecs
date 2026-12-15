@@ -3,15 +3,15 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{archetypes::ArchetypeId, id::Id};
+use crate::{id::Id, storage::ArchetypeId};
 
 /// Error returned if accessing an [IdRecord] fails
-#[derive(thiserror::Error, Debug, Clone, Copy)]
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[error("{0} is not alive")]
 pub struct NotAlive(pub Id);
 
-#[derive(thiserror::Error, Debug, Clone, Copy)]
-#[error("Id allocator has exhasuted all available ids")]
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("every id is in use")]
 pub struct IdsExhausted;
 
 /// Where a live id's row is.

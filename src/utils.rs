@@ -1,27 +1,26 @@
-use core::fmt;
-use std::{cmp::Ordering, num::NonZeroU32, sync::atomic::AtomicU32};
+use std::{
+    cmp::Ordering,
+    fmt,
+    marker::PhantomData,
+    num::NonZeroU32,
+    ops::{Index, IndexMut},
+    sync::atomic::{self, AtomicU32},
+};
 
-/// A non-max 32-bit id
+/// A 32-bit value that is never `u32::MAX`, so `Option<NonMaxU32>` is the
+/// size of a `u32`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct NonMaxU32(NonZeroU32);
 
 impl NonMaxU32 {
-    /// Stores `!n`, so `u32::MAX` maps to zero and is rejected; this gives
-    /// `Option<NonMaxU32>` the same size as `u32`.
+    /// Stores `!n`, so `u32::MAX` maps to zero and is rejected.
     #[inline(always)]
     pub const fn new(n: u32) -> Option<Self> {
         match NonZeroU32::new(!n) {
             Some(n) => Some(Self(n)),
             None => None,
         }
-    }
-
-    /// # Safety
-    /// Caller must ensure that `n` is not equal to u32::MAX
-    #[inline(always)]
-    pub const unsafe fn new_unchecked(n: u32) -> Self {
-        Self(unsafe { ::core::num::NonZeroU32::new_unchecked(n ^ u32::MAX) })
     }
 
     #[inline(always)]
@@ -50,7 +49,8 @@ impl fmt::Debug for NonMaxU32 {
     }
 }
 
-/// The id slot of one static key, assigned when its kind's keys are sorted.
+/// The id of one static declaration. Unassigned until the start-up pass
+/// stores the declaration's position in its slice.
 #[derive(Debug)]
 #[repr(transparent)]
 pub struct KeySlot(AtomicU32);
@@ -61,60 +61,120 @@ impl KeySlot {
         Self(AtomicU32::new(u32::MAX))
     }
 
+    /// The assigned id, or `u32::MAX` while unassigned.
     #[inline(always)]
     pub(crate) fn load(&self) -> u32 {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.0.load(atomic::Ordering::Relaxed)
+    }
+
+    /// Assigns `id`. Returns `false` if the slot already had one, which
+    /// happens only when its declaration appears twice in its slice.
+    pub(crate) fn assign(&self, id: u32) -> bool {
+        self.0
+            .compare_exchange(
+                u32::MAX,
+                id,
+                atomic::Ordering::Relaxed,
+                atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+}
+
+/// An id that is the index of an item in its registry.
+pub(crate) trait DenseId: Copy {
+    /// The id at `index`, or `None` past the largest id.
+    fn from_index(index: usize) -> Option<Self>;
+
+    fn index(self) -> usize;
+}
+
+/// Items indexed by a dense id. Items are only ever appended, so an id
+/// stays valid for as long as the registry lives.
+pub(crate) struct IdVec<I, T> {
+    items: Vec<T>,
+    marker: PhantomData<fn(I) -> I>,
+}
+
+impl<I, T> Default for IdVec<I, T> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<I: DenseId, T> IdVec<I, T> {
+    /// The id the next pushed item gets, or `None` when the id space is
+    /// full.
+    #[inline]
+    pub(crate) fn next_id(&self) -> Option<I> {
+        I::from_index(self.items.len())
+    }
+
+    /// Appends `item` and returns its id, or returns `None` and drops it
+    /// when the id space is full.
+    #[inline]
+    pub(crate) fn push(&mut self, item: T) -> Option<I> {
+        let id = self.next_id()?;
+        self.items.push(item);
+        Some(id)
     }
 
     #[inline(always)]
-    pub(crate) fn store(&self, slot: u32) {
-        self.0.store(slot, std::sync::atomic::Ordering::Relaxed);
+    pub(crate) fn get(&self, id: I) -> Option<&T> {
+        self.items.get(id.index())
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self, id: I) -> Option<&mut T> {
+        self.items.get_mut(id.index())
+    }
+
+    /// Items `a` and `b`, both writable.
+    ///
+    /// # Panics
+    /// Panics if `a` and `b` are equal, or either is out of bounds.
+    #[inline]
+    pub(crate) fn get_2_mut(&mut self, a: I, b: I) -> (&mut T, &mut T) {
+        let (a, b) = (a.index(), b.index());
+        assert!(a != b, "an item cannot be borrowed twice");
+        if a < b {
+            let (low, high) = self.items.split_at_mut(b);
+            (&mut low[a], &mut high[0])
+        } else {
+            let (low, high) = self.items.split_at_mut(a);
+            (&mut high[0], &mut low[b])
+        }
+    }
+
+    /// Every id from `start` on, ascending.
+    #[inline]
+    pub(crate) fn ids_from(&self, start: usize) -> impl Iterator<Item = I> + use<I, T> {
+        (start..self.items.len()).map(|i| I::from_index(i).expect("every pushed item has an id"))
+    }
+
+    #[inline]
+    pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+        self.items.iter_mut()
     }
 }
 
-/// A key declared statically: its name, former names, and the slot its id is
-/// stored in.
-pub(crate) trait StaticKey: Sync + 'static {
-    /// What the keys name, for panic messages.
-    const KIND: &'static str;
+impl<I: DenseId, T> Index<I> for IdVec<I, T> {
+    type Output = T;
 
-    fn slot(&self) -> &KeySlot;
-    fn path(&self) -> &'static str;
-    fn aliases(&self) -> &'static [&'static str];
+    #[inline(always)]
+    fn index(&self, id: I) -> &T {
+        &self.items[id.index()]
+    }
 }
 
-/// Static keys sorted by path. A key's id is its index. Names are claimed
-/// in each `Ecs`'s name tree, which rejects names claimed twice.
-pub(crate) struct Statics<K: 'static> {
-    pub(crate) keys: Box<[&'static K]>,
-}
-
-impl<K: StaticKey> Statics<K> {
-    /// Sorts `keys` by path and stores each key's index in its slot.
-    ///
-    /// # Panics
-    /// Panics if there are `u32::MAX` keys or more, or if a key appears
-    /// more than once.
-    pub(crate) fn new(keys: &[&'static K]) -> Self {
-        let kind = K::KIND;
-        assert!(keys.len() < (u32::MAX as usize), "too many {kind} keys");
-
-        let mut keys: Box<[&'static K]> = keys.into();
-        keys.sort_unstable_by_key(|k| k.path());
-
-        keys.iter()
-            .enumerate()
-            .for_each(|(i, k)| k.slot().store(i as u32));
-
-        keys.iter().enumerate().for_each(|(i, k)| {
-            assert!(
-                k.slot().load() == (i as u32),
-                "{kind} key `{}` shares its slot with another key",
-                k.path()
-            );
-        });
-
-        Self { keys }
+impl<I: DenseId, T> IndexMut<I> for IdVec<I, T> {
+    #[inline(always)]
+    fn index_mut(&mut self, id: I) -> &mut T {
+        &mut self.items[id.index()]
     }
 }
 
@@ -127,13 +187,11 @@ pub(crate) const fn str_eq(a: &str, b: &str) -> bool {
     }
 
     let mut i = 0;
-
     while i < a.len() {
         if a[i] != b[i] {
             return false;
         }
         i += 1;
     }
-
     true
 }

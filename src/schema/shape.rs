@@ -1,6 +1,6 @@
 use std::{alloc::Layout, mem::offset_of};
 
-use crate::{HasMeta, Id, utils::str_eq};
+use crate::{Id, utils::str_eq};
 
 /// The layout of a value: its size, alignment and structure.
 ///
@@ -28,9 +28,10 @@ pub struct Fingerprint {
     pub physical: u64,
 }
 
-#[derive(Debug)]
-pub enum Kind {
-    Id,
+/// A value with no parts: a number, a `bool`, or an `Id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Leaf {
+    Bool,
     U8,
     U16,
     U32,
@@ -41,7 +42,91 @@ pub enum Kind {
     I64,
     F32,
     F64,
-    Bool,
+    Id,
+}
+
+impl Leaf {
+    /// Every leaf.
+    pub const ALL: [Leaf; 12] = [
+        Leaf::Bool,
+        Leaf::U8,
+        Leaf::U16,
+        Leaf::U32,
+        Leaf::U64,
+        Leaf::I8,
+        Leaf::I16,
+        Leaf::I32,
+        Leaf::I64,
+        Leaf::F32,
+        Leaf::F64,
+        Leaf::Id,
+    ];
+
+    /// The name of the Rust type the leaf maps to, which names it in every
+    /// schema.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Leaf::Bool => "bool",
+            Leaf::U8 => "u8",
+            Leaf::U16 => "u16",
+            Leaf::U32 => "u32",
+            Leaf::U64 => "u64",
+            Leaf::I8 => "i8",
+            Leaf::I16 => "i16",
+            Leaf::I32 => "i32",
+            Leaf::I64 => "i64",
+            Leaf::F32 => "f32",
+            Leaf::F64 => "f64",
+            Leaf::Id => "Id",
+        }
+    }
+
+    /// The shape of the Rust type the leaf maps to.
+    pub const fn shape(self) -> &'static Shape {
+        match self {
+            Leaf::Bool => <bool as Native>::SHAPE,
+            Leaf::U8 => <u8 as Native>::SHAPE,
+            Leaf::U16 => <u16 as Native>::SHAPE,
+            Leaf::U32 => <u32 as Native>::SHAPE,
+            Leaf::U64 => <u64 as Native>::SHAPE,
+            Leaf::I8 => <i8 as Native>::SHAPE,
+            Leaf::I16 => <i16 as Native>::SHAPE,
+            Leaf::I32 => <i32 as Native>::SHAPE,
+            Leaf::I64 => <i64 as Native>::SHAPE,
+            Leaf::F32 => <f32 as Native>::SHAPE,
+            Leaf::F64 => <f64 as Native>::SHAPE,
+            Leaf::Id => <Id as Native>::SHAPE,
+        }
+    }
+
+    /// Whether some bit patterns of the leaf are not valid values.
+    pub const fn needs_validation(self) -> bool {
+        matches!(self, Leaf::Bool | Leaf::Id)
+    }
+
+    /// The leaf's byte in fingerprints. Part of the serialized format: these
+    /// values never change.
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Leaf::Bool => 1,
+            Leaf::U8 => 2,
+            Leaf::U16 => 3,
+            Leaf::U32 => 4,
+            Leaf::U64 => 5,
+            Leaf::I8 => 6,
+            Leaf::I16 => 7,
+            Leaf::I32 => 8,
+            Leaf::I64 => 9,
+            Leaf::F32 => 10,
+            Leaf::F64 => 11,
+            Leaf::Id => 12,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Kind {
+    Leaf(Leaf),
     Str(usize),
     Array(&'static Shape, usize),
     Struct(&'static [Field]),
@@ -69,10 +154,12 @@ impl Tag {
     }
 }
 
-/// A named field at a byte offset within its parent.
+/// A named field at a byte offset within its parent. Its aliases are former
+/// names, matched when data saved under an older shape is loaded.
 #[derive(Debug)]
 pub struct Field {
     pub name: &'static str,
+    pub aliases: &'static [&'static str],
     pub offset: usize,
     pub shape: &'static Shape,
 }
@@ -82,17 +169,26 @@ impl Field {
     pub const fn new(name: &'static str, offset: usize, shape: &'static Shape) -> Self {
         Self {
             name,
+            aliases: &[],
             offset,
             shape,
         }
     }
+
+    /// The field, also answering to `aliases`.
+    #[inline]
+    pub const fn with_aliases(self, aliases: &'static [&'static str]) -> Self {
+        Self { aliases, ..self }
+    }
 }
 
 /// One arm of a union: the tag value selecting it, and its fields at
-/// offsets within the whole union.
+/// offsets within the whole union. Its aliases are former names, matched
+/// when data saved under an older shape is loaded.
 #[derive(Debug)]
 pub struct Variant {
     pub name: &'static str,
+    pub aliases: &'static [&'static str],
     pub value: u64,
     pub fields: &'static [Field],
 }
@@ -102,14 +198,68 @@ impl Variant {
     pub const fn new(name: &'static str, value: u64, fields: &'static [Field]) -> Self {
         Self {
             name,
+            aliases: &[],
             value,
             fields,
         }
     }
+
+    /// The variant, also answering to `aliases`.
+    #[inline]
+    pub const fn with_aliases(self, aliases: &'static [&'static str]) -> Self {
+        Self { aliases, ..self }
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Flags {
+/// Whether `s` is `name` or one of `aliases`.
+const fn answers_to(name: &str, aliases: &[&str], s: &str) -> bool {
+    if str_eq(name, s) {
+        return true;
+    }
+    let mut i = 0;
+    while i < aliases.len() {
+        if str_eq(aliases[i], s) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether some name or alias of `a` is a name or alias of `b`.
+const fn share_a_name(a: (&str, &[&str]), b: (&str, &[&str])) -> bool {
+    if answers_to(b.0, b.1, a.0) {
+        return true;
+    }
+    let mut i = 0;
+    while i < a.1.len() {
+        if answers_to(b.0, b.1, a.1[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether some alias repeats `name` or an earlier alias.
+const fn repeats_a_name(name: &str, aliases: &[&str]) -> bool {
+    let mut i = 0;
+    while i < aliases.len() {
+        if answers_to(name, slice_to(aliases, i), aliases[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The first `len` items of `items`.
+const fn slice_to<'a>(items: &'a [&'a str], len: usize) -> &'a [&'a str] {
+    items.split_at(len).0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Flags {
     /// Every byte belongs to a leaf: no padding, in any arm.
     pub(crate) dense: bool,
     /// Some leaf has bit patterns that are not valid values.
@@ -118,23 +268,26 @@ pub struct Flags {
     pub(crate) has_ids: bool,
 }
 
-impl Shape {
-    /// A leaf of the given kind, at the size and alignment of the Rust type
-    /// `Native` maps it to.
-    const fn leaf(kind: Kind, layout: Layout) -> Self {
-        let validated = matches!(kind, Kind::Bool | Kind::Id);
-        let has_ids = matches!(kind, Kind::Id);
-        let fingerprint = leaf_print(kind.code());
+impl Flags {
+    /// The flags of the leaf `leaf`.
+    pub(crate) const fn leaf(leaf: Leaf) -> Self {
+        Self {
+            dense: true,
+            validated: leaf.needs_validation(),
+            has_ids: matches!(leaf, Leaf::Id),
+        }
+    }
+}
 
+impl Shape {
+    /// The leaf `leaf`, at the size and alignment of the Rust type it maps
+    /// to.
+    const fn leaf(leaf: Leaf, layout: Layout) -> Self {
         Self {
             layout,
-            kind,
-            flags: Flags {
-                dense: true,
-                validated,
-                has_ids,
-            },
-            fingerprint,
+            kind: Kind::Leaf(leaf),
+            flags: Flags::leaf(leaf),
+            fingerprint: leaf_print(leaf.code()),
         }
     }
 
@@ -252,12 +405,17 @@ impl Shape {
             if v.value > max {
                 panic!("union variant value does not fit in its tag");
             }
+            if repeats_a_name(v.name, v.aliases) {
+                panic!("a variant's aliases repeat its names");
+            }
+
             let mut j = i + 1;
             while j < variants.len() {
-                if variants[j].value == v.value {
+                let w = &variants[j];
+                if w.value == v.value {
                     panic!("union variants share a tag value");
                 }
-                if str_eq(variants[j].name, v.name) {
+                if share_a_name((v.name, v.aliases), (w.name, w.aliases)) {
                     panic!("union variants share a name");
                 }
                 j += 1;
@@ -339,31 +497,8 @@ impl Shape {
     }
 }
 
-impl Kind {
-    /// The kind's byte in fingerprints. Part of the serialized format: these
-    /// values never change.
-    pub(crate) const fn code(&self) -> u8 {
-        match self {
-            Kind::Bool => 1,
-            Kind::U8 => 2,
-            Kind::U16 => 3,
-            Kind::U32 => 4,
-            Kind::U64 => 5,
-            Kind::I8 => 6,
-            Kind::I16 => 7,
-            Kind::I32 => 8,
-            Kind::I64 => 9,
-            Kind::F32 => 10,
-            Kind::F64 => 11,
-            Kind::Id => 12,
-            Kind::Str(..) => STR,
-            Kind::Array(..) => ARRAY,
-            Kind::Struct(..) => STRUCT,
-            Kind::Union(..) => UNION,
-        }
-    }
-}
-
+/// The bytes of the kinds that are not leaves in fingerprints, after the
+/// leaves' bytes. Part of the serialized format: these values never change.
 const STR: u8 = 16;
 const ARRAY: u8 = 13;
 const STRUCT: u8 = 14;
@@ -426,8 +561,8 @@ const fn field_sums(fields: &'static [Field]) -> Fingerprint {
     sums
 }
 
-/// The fingerprint of a leaf whose kind has the byte `code`.
-pub(crate) const fn leaf_print(code: u8) -> Fingerprint {
+/// The fingerprint of a leaf whose byte is `code`.
+const fn leaf_print(code: u8) -> Fingerprint {
     let code = Fnv::new().u8(code).finish();
     Fingerprint {
         logical: code,
@@ -525,7 +660,8 @@ const fn value_layout(size: usize, align: usize) -> Layout {
 }
 
 /// Checks that every field lies in `[start, size)`, is aligned, is no more
-/// aligned than `align`, and overlaps no other field or shares its name.
+/// aligned than `align`, and overlaps no other field, and that no two names or
+/// aliases of the fields are equal.
 const fn check_fields(size: usize, align: usize, start: usize, fields: &'static [Field]) {
     let mut i = 0;
     while i < fields.len() {
@@ -543,6 +679,9 @@ const fn check_fields(size: usize, align: usize, start: usize, fields: &'static 
         if f.shape.align() > align {
             panic!("field is more aligned than its parent");
         }
+        if repeats_a_name(f.name, f.aliases) {
+            panic!("a field's aliases repeat its names");
+        }
         i += 1;
     }
 
@@ -553,7 +692,7 @@ const fn check_fields(size: usize, align: usize, start: usize, fields: &'static 
         let mut j = i + 1;
         while j < fields.len() {
             let g = &fields[j];
-            if str_eq(f.name, g.name) {
+            if share_a_name((f.name, f.aliases), (g.name, g.aliases)) {
                 panic!("fields share a name");
             }
             let empty = (f.shape.size() == 0) || (g.shape.size() == 0);
@@ -599,16 +738,16 @@ const fn merge_fields(flags: &mut Flags, fields: &'static [Field]) -> usize {
 ///   offset and shape.
 /// - Every byte that no field covers is padding.
 /// - Every bit pattern that passes `SHAPE`'s validation is a valid `Self`.
-pub unsafe trait Native: HasMeta {
+pub unsafe trait Native: Copy + Send + Sync + 'static {
     const SHAPE: &'static Shape;
 }
 
 macro_rules! native_leaf {
-    ($($ty:ty => $kind:ident),+ $(,)?) => {$(
+    ($($ty:ty => $leaf:ident),+ $(,)?) => {$(
         // SAFETY: a leaf of the type's own size and alignment, validated
         // per its kind.
         unsafe impl Native for $ty {
-            const SHAPE: &'static Shape = &Shape::leaf(Kind::$kind, Layout::new::<$ty>());
+            const SHAPE: &'static Shape = &Shape::leaf(Leaf::$leaf, Layout::new::<$ty>());
         }
     )+};
 }
