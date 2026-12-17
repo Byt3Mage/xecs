@@ -29,9 +29,10 @@ pub use memory::TableData;
 pub use query::{
     GetError, Query, QueryGetError, StorageMismatch,
     access::{Access, Match, Target},
-    combine::{Combined, QueryHandle, QueryParam, QuerySet, combine, release},
-    data::{QueryData, ReadOnlyData, Rel, SliceData, Table},
+    combine::{Combined, QueryHandle, QueryParam, QuerySet, TableQueryHandle, combine, release},
+    data::{QueryData, ReadOnlyData, Rel, Row, RowAccess, SliceData, Table},
     filter::{QueryFilter, With, Without},
+    table::TableQuery,
 };
 pub use schema::{
     DataType, Def, FieldDecl, FieldRef, Fields, Fingerprint, Generic, InvalidValue, Leaf,
@@ -44,9 +45,9 @@ pub use storage::{
     Arity, COMPONENT_KEYS, ColMut, ColRef, Component, ComponentDef, ComponentId, ComponentKey,
     ComponentTuple, Cycles, DataOf, Edge, EdgeOf, EdgeShape, FieldDef, OnDelete, RELATION_KEYS,
     RegisterError, RelMut, RelRef, RelateError, Relation, RelationDef, RelationDesc, RelationId,
-    RelationKey, RowError, RowIndex, RowStorage, SET_KEYS, SetDef, SetError, SetId, SetKey,
-    Signature, Storage, TABLE_KEYS, TableDef, TableDefError, TableError, TableId, TableKey,
-    TableRow, Tag, ValuesOf,
+    RelationKey, RowError, RowIndex, RowStorage, RowStore, SET_KEYS, SetDef, SetError, SetId,
+    SetKey, Signature, Storage, TABLE_KEYS, TableDef, TableDefError, TableError, TableId, TableKey,
+    TableRow, TableTicks, Tag, Tick, ValuesOf,
 };
 pub use utils::KeySlot;
 pub use xecs_macros::Native;

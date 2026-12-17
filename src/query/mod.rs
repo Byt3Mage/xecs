@@ -2,12 +2,13 @@ pub mod access;
 pub mod combine;
 pub mod data;
 pub mod filter;
+pub mod table;
 
 use std::marker::PhantomData;
 
 use crate::{
     id::{Id, allocator::NotAlive},
-    storage::{ArchetypeId, Storage},
+    storage::{ArchetypeId, Storage, Tick},
 };
 
 use data::{QueryData, ReadOnlyData, SliceData};
@@ -37,7 +38,8 @@ pub(crate) unsafe fn fetch_one<'w, D: QueryData>(
     // SAFETY:
     // - `state` was resolved for `id`'s archetype, and `r.row` is its row.
     // - the caller holds `D`'s access.
-    Ok(unsafe { D::fetch_row(D::fetch(state, storage, archetype), r.row as usize) })
+    unsafe { D::fetch_row(D::fetch(state, storage, archetype), r.row as usize) }
+        .ok_or(GetError::NoMatch)
 }
 
 /// Error returned when fetching one id from a query fails.
@@ -137,25 +139,54 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
                 // - `row < len`
                 // - archetype is unchanged during the run
                 // - caller holds `D`'s access.
-                f(unsafe { D::fetch_row(fetch, row) });
+                if let Some(value) = unsafe { D::fetch_row(fetch, row) } {
+                    f(value);
+                }
             }
         }
     }
 
-    /// Calls `f` with the slices of every non-empty matched archetype.
+    /// Calls `f` with the slices of every non-empty matched archetype in
+    /// which anything `D` reads or writes, or any row, changed at or after
+    /// `since`.
     ///
     /// # Safety
     /// The caller holds the access `D` reports for `'w`.
-    unsafe fn run_archetypes<'w>(&self, storage: &'w Storage, mut f: impl FnMut(D::Slice<'w>))
-    where
+    ///
+    /// # Panics
+    /// Panics if `since` is past the storage's tick, so it was not handed out
+    /// by this storage.
+    unsafe fn run_archetypes<'w>(
+        &self,
+        storage: &'w Storage,
+        since: Tick,
+        mut f: impl FnMut(D::Slice<'w>),
+    ) where
         D: SliceData,
     {
+        assert!(
+            since <= storage.tick(),
+            "`since` is past the storage's tick, so another storage handed it out"
+        );
+
+        let Tick(since) = since;
         for &(id, state) in &self.matched {
             let archetype = &storage.archetypes[id];
             let len = archetype.num_rows() as usize;
 
             if len == 0 {
                 continue;
+            }
+
+            if since > 0 {
+                let written = archetype
+                    .data
+                    .rows_written()
+                    .max(D::written(state, storage, archetype));
+
+                if written < since {
+                    continue;
+                }
             }
 
             // SAFETY:
@@ -183,7 +214,8 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
         // - `state` was resolved for this archetype,
         // - `r.row` is a live row
         // - caller holds `D`'s access.
-        Ok(unsafe { D::fetch_row(D::fetch(state, storage, archetype), r.row as usize) })
+        unsafe { D::fetch_row(D::fetch(state, storage, archetype), r.row as usize) }
+            .ok_or(GetError::NoMatch)
     }
 
     /// Calls `f` with the item of every matched row. Each item lives for
@@ -226,10 +258,25 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     where
         D: SliceData,
     {
+        self.each_archetype_since(storage, Tick::ZERO, f)
+    }
+
+    /// Calls `f` with the column slices of every non-empty matched archetype
+    /// in which anything `D` reads or writes, or any row, changed at or after
+    /// tick `since`.
+    pub fn each_archetype_since<'w>(
+        &mut self,
+        storage: &'w mut (impl AsMut<Storage> + ?Sized),
+        since: Tick,
+        f: impl FnMut(D::Slice<'w>),
+    ) -> Result<(), StorageMismatch>
+    where
+        D: SliceData,
+    {
         let storage = storage.as_mut();
         self.update(storage)?;
         // SAFETY: `storage` is borrowed uniquely for `'w`.
-        unsafe { self.run_archetypes(storage, f) };
+        unsafe { self.run_archetypes(storage, since, f) };
         Ok(())
     }
 
@@ -243,10 +290,28 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     where
         D: SliceData + ReadOnlyData,
     {
+        self.read_archetype_since(storage, Tick::ZERO, f)
+    }
+
+    /// Calls `f` with the column slices of every non-empty matched archetype
+    /// in which anything `D` reads or writes, or any row, changed at or after
+    /// `since`.
+    ///
+    /// # Panics
+    /// Panics if `since` is past the storage's tick.
+    pub fn read_archetype_since<'w>(
+        &mut self,
+        storage: &'w (impl AsRef<Storage> + ?Sized),
+        since: Tick,
+        f: impl FnMut(D::Slice<'w>),
+    ) -> Result<(), StorageMismatch>
+    where
+        D: SliceData + ReadOnlyData,
+    {
         let storage = storage.as_ref();
         self.update(storage)?;
         // SAFETY: `D` only reads.
-        unsafe { self.run_archetypes(storage, f) };
+        unsafe { self.run_archetypes(storage, since, f) };
         Ok(())
     }
 

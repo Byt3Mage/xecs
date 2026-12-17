@@ -1,9 +1,11 @@
 mod archetype;
 mod component;
 mod relation;
+mod row_store;
 mod set;
 mod signature;
 mod table;
+mod tick;
 
 use std::{
     hash::BuildHasherDefault,
@@ -27,14 +29,16 @@ pub use relation::{
     Arity, Cycles, Edge, EdgeOf, EdgeShape, OnDelete, RELATION_KEYS, RelMut, RelRef, RelateError,
     Relation, RelationDef, RelationDesc, RelationId, RelationKey,
 };
+pub use row_store::RowStore;
 pub use set::{ComponentTuple, SET_KEYS, SetDef, SetError, SetId, SetKey, Tag, ValuesOf};
 pub(crate) use set::{RawValues, RowSource, Sets, Typed, assert_writable, check_list};
 pub use signature::Signature;
 pub use table::{
     ColMut, ColRef, FieldDef, RowIndex, RowStorage, TABLE_KEYS, TableDef, TableDefError, TableId,
-    TableKey, TableRow,
+    TableKey, TableRow, TableTicks,
 };
 pub(crate) use table::{TableRecord, TableRows};
+pub use tick::Tick;
 
 use crate::{
     id::{
@@ -112,6 +116,7 @@ pub struct Storage {
     pub(crate) transitions: Transitions,
     pub(crate) relations: IdVec<RelationId, RelationRecord>,
     pub(crate) tables: IdVec<TableId, TableRecord>,
+    pub(crate) tick: u64,
     scratch: Scratch,
 }
 
@@ -178,6 +183,7 @@ impl Storage {
             transitions: Transitions::new(),
             relations: IdVec::default(),
             tables: IdVec::default(),
+            tick: 0,
             scratch: Scratch::default(),
         };
 
@@ -224,6 +230,22 @@ impl Storage {
     #[inline(always)]
     pub fn storage_id(&self) -> u32 {
         self.id
+    }
+
+    /// The tick every write is stamped with. A reader treats anything
+    /// stamped at or after the tick it last read at as changed.
+    #[inline(always)]
+    pub fn tick(&self) -> Tick {
+        Tick(self.tick)
+    }
+
+    /// Moves the tick forward and returns it. A reader calls this after
+    /// reading and keeps the result as the tick it last read at, so later
+    /// writes are stamped at or after it.
+    #[inline(always)]
+    pub fn advance_tick(&mut self) -> Tick {
+        self.tick += 1;
+        Tick(self.tick)
     }
 
     /// Registers a component defined by `def`.
@@ -316,9 +338,12 @@ impl Storage {
         #[inline(never)]
         fn settle_reserved(storage: &mut Storage) {
             let Storage {
-                ids, archetypes, ..
+                ids,
+                archetypes,
+                tick,
+                ..
             } = storage;
-            ids.settle(|id| archetypes.push_root(id));
+            ids.settle(|id| archetypes.push_root(id, *tick));
         }
 
         if self.ids.has_reserved() {
@@ -341,11 +366,12 @@ impl Storage {
             sets,
             archetypes,
             transitions,
+            tick,
             ..
         } = self;
         let t = transitions.insert(r.archetype, set, archetypes, sets, components);
         // SAFETY: `r` is live, and `t` was built for its archetype and `set`.
-        unsafe { archetypes.insert_row(ids, r, t, values) };
+        unsafe { archetypes.insert_row(ids, r, t, values, *tick) };
     }
 
     /// Removes the components of `set` from the row at `r`, ignoring any it
@@ -360,11 +386,12 @@ impl Storage {
             sets,
             archetypes,
             transitions,
+            tick,
             ..
         } = self;
         let t = transitions.remove(r.archetype, set, archetypes, sets, components);
         // SAFETY: `r` is live, and `t` was built for its archetype.
-        unsafe { archetypes.remove_row(ids, r, t) };
+        unsafe { archetypes.remove_row(ids, r, t, *tick) };
     }
 
     /// Creates one id holding `values` as `set`.
@@ -385,6 +412,7 @@ impl Storage {
             sets,
             archetypes,
             transitions,
+            tick,
             ..
         } = self;
         let t = transitions.root(set, archetypes, sets, components);
@@ -394,10 +422,11 @@ impl Storage {
         ids.new_id(|id| {
             // SAFETY: one row is reserved, and a transition out of the root
             // archetype writes every column of its destination.
-            let row = unsafe { dst.data.push_row(id) };
+            let row = unsafe { dst.data.push_row(id, *tick) };
             // SAFETY: `row` is within capacity, and `values` is as the caller
             // states.
             unsafe { values.write(&mut dst.data, &t.writes, row) };
+            dst.data.stamp(&t.writes, *tick);
             IdRecord {
                 archetype: t.dst,
                 row,
@@ -429,8 +458,10 @@ impl Storage {
             sets,
             archetypes,
             transitions,
+            tick,
             ..
         } = self;
+
         let t = transitions.root(set, archetypes, sets, components);
         let dst = &mut archetypes[t.dst];
         dst.data.reserve(out.len());
@@ -440,7 +471,7 @@ impl Storage {
                 // SAFETY: `out.len()` rows are reserved, one used per slot,
                 // and a transition out of the root archetype writes every
                 // column of its destination.
-                let row = unsafe { dst.data.push_row(id) };
+                let row = unsafe { dst.data.push_row(id, *tick) };
                 // SAFETY: `row` is within capacity, and `f`'s values are as
                 // the caller states.
                 unsafe { f(i, id).write(&mut dst.data, &t.writes, row) };
@@ -450,7 +481,101 @@ impl Storage {
                 }
             })?;
         }
+        dst.data.stamp(&t.writes, *tick);
         Ok(())
+    }
+
+    /// Reserves `N` ids, whose records are created through the result. The
+    /// ids exist before any record does, so a record's values may hold any
+    /// of them. Nothing is reserved unless every id can be.
+    #[inline]
+    pub fn reserve<const N: usize>(&mut self) -> Result<Reserved<'_, N>, IdsExhausted> {
+        self.settle();
+        let mut ids = [Id::new(0, NonZeroU32::MIN); N];
+        self.ids.take(&mut ids)?;
+        Ok(Reserved {
+            storage: self,
+            ids,
+            placed: [false; N],
+        })
+    }
+
+    /// Creates the row of the taken `id`, holding `values` as `set`.
+    ///
+    /// # Safety
+    /// `set` is a set of this storage, and `values` writes its components
+    /// with a column, in field order.
+    #[inline]
+    unsafe fn place(&mut self, id: Id, set: SetId, values: impl RowSource) {
+        let Self {
+            ids,
+            components,
+            sets,
+            archetypes,
+            transitions,
+            tick,
+            ..
+        } = self;
+        let t = transitions.root(set, archetypes, sets, components);
+        let dst = &mut archetypes[t.dst];
+        dst.data.reserve(1);
+        // SAFETY: one row is reserved, and a transition out of the root
+        // archetype writes every column of its destination.
+        let row = unsafe { dst.data.push_row(id, *tick) };
+        // SAFETY: `row` is within capacity, and `values` is as the caller
+        // states.
+        unsafe { values.write(&mut dst.data, &t.writes, row) };
+        dst.data.stamp(&t.writes, *tick);
+        ids.place(
+            id,
+            IdRecord {
+                archetype: t.dst,
+                row,
+            },
+        );
+    }
+
+    /// Creates the rows of the taken `taken`, each holding its value of
+    /// `values` as `set`.
+    ///
+    /// # Safety
+    /// As `place`, for every value.
+    #[inline]
+    unsafe fn place_many(
+        &mut self,
+        set: SetId,
+        taken: &[Id],
+        values: impl IntoIterator<Item = impl RowSource>,
+    ) {
+        let Self {
+            ids,
+            components,
+            sets,
+            archetypes,
+            transitions,
+            tick,
+            ..
+        } = self;
+        let t = transitions.root(set, archetypes, sets, components);
+        let dst = &mut archetypes[t.dst];
+        dst.data.reserve(taken.len());
+        for (&id, values) in taken.iter().zip(values) {
+            // SAFETY: `taken.len()` rows are reserved, one used per id, and a
+            // transition out of the root archetype writes every column of its
+            // destination.
+            let row = unsafe { dst.data.push_row(id, *tick) };
+            // SAFETY: `row` is within capacity, and `values` is as the caller
+            // states.
+            unsafe { values.write(&mut dst.data, &t.writes, row) };
+            ids.place(
+                id,
+                IdRecord {
+                    archetype: t.dst,
+                    row,
+                },
+            );
+        }
+        dst.data.stamp(&t.writes, *tick);
     }
 
     /// Creates an [Id] with no components.
@@ -458,9 +583,12 @@ impl Storage {
     pub fn insert_empty(&mut self) -> Result<Id, IdsExhausted> {
         self.settle();
         let Self {
-            ids, archetypes, ..
+            ids,
+            archetypes,
+            tick,
+            ..
         } = self;
-        ids.new_id(|id| archetypes.push_root(id))
+        ids.new_id(|id| archetypes.push_root(id, *tick))
     }
 
     /// Creates an [Id] holding `values`, one per component of `S`.
@@ -591,6 +719,7 @@ impl Storage {
             sets,
             archetypes,
             transitions,
+            tick,
             ..
         } = self;
         let t = transitions.root(set, archetypes, sets, components);
@@ -603,7 +732,7 @@ impl Storage {
                 archetype: t.dst,
                 // SAFETY: `ids.len()` rows are reserved, one used per slot,
                 // and every column is written below before any read.
-                row: unsafe { dst.data.push_row(id) },
+                row: unsafe { dst.data.push_row(id, *tick) },
             })?;
         }
 
@@ -615,6 +744,7 @@ impl Storage {
                 src.copy_to_nonoverlapping(column.row(first), column.layout.size() * ids.len())
             };
         }
+        dst.data.stamp(&t.writes, *tick);
         Ok(IdRecord {
             archetype: t.dst,
             row: first,
@@ -763,7 +893,7 @@ impl Storage {
         unsafe {
             self.tables[T::KEY.id()]
                 .rows
-                .put(def, id, (&raw const row).cast())
+                .put(def, id, (&raw const row).cast(), self.tick)
         };
         Ok(())
     }
@@ -786,7 +916,7 @@ impl Storage {
     /// Removes `id`'s row of table `T`. Returns whether `T` held one.
     #[inline]
     pub fn evict<T: TableRow>(&mut self, id: Id) -> bool {
-        self.tables[T::KEY.id()].rows.evict(id)
+        self.tables[T::KEY.id()].rows.evict(id, self.tick)
     }
 
     /// Table `T`.
@@ -796,12 +926,42 @@ impl Storage {
         unsafe { self.tables[T::KEY.id()].rows.view::<T>() }
     }
 
+    /// The ticks of table `T`.
+    #[inline]
+    pub fn table_ticks<T: TableRow>(&self) -> TableTicks<'_> {
+        TableTicks(self.tables[T::KEY.id()].rows.data())
+    }
+
+    /// The ticks of `table`.
+    #[inline]
+    pub fn table_ticks_in(&self, table: TableId) -> Result<TableTicks<'_>, TableError> {
+        let record = self.tables.get(table).ok_or(TableError::Unknown(table))?;
+        Ok(TableTicks(record.rows.data()))
+    }
+
+    /// The tick of the last edge added to or removed from relation `R`, or
+    /// payload written.
+    #[inline]
+    pub fn relation_written<R: Relation>(&self) -> Tick {
+        Tick(self.relations[R::RELATION.id()].written())
+    }
+
+    /// The tick of the last edge added to or removed from `rel`, or payload
+    /// written.
+    #[inline]
+    pub fn relation_written_in(&self, rel: RelationId) -> Result<Tick, RelateError> {
+        self.known_relation(rel)?;
+        Ok(Tick(self.relations[rel].written()))
+    }
+
     /// Table `T`, with writable columns.
     #[inline]
     pub fn table_mut<T: TableRow>(&mut self) -> T::Mut<'_> {
+        let rows = &self.tables[T::KEY.id()].rows;
+        rows.data().stamp_all(self.tick);
         // SAFETY: these are `T`'s rows, and `self` is borrowed uniquely for
         // as long as the result.
-        unsafe { self.tables[T::KEY.id()].rows.view_mut::<T>() }
+        unsafe { rows.view_mut::<T>() }
     }
 
     /// Puts the row at `src` into `id`'s row of `table`, replacing any row
@@ -823,7 +983,7 @@ impl Storage {
         let (def, rows) = record.split_mut();
         // SAFETY: `def` is the table's definition, and `src` is as the caller
         // states.
-        unsafe { rows.put(def, id, src) };
+        unsafe { rows.put(def, id, src, self.tick) };
         Ok(())
     }
 
@@ -865,7 +1025,7 @@ impl Storage {
             .tables
             .get_mut(table)
             .ok_or(TableError::Unknown(table))?;
-        Ok(record.rows.evict(id))
+        Ok(record.rows.evict(id, self.tick))
     }
 
     /// Destroys `id`, its row, its row in every table, and its edges. Sources
@@ -896,11 +1056,11 @@ impl Storage {
     /// Destroys the live `id`, its row, and its row in every table.
     fn destroy(&mut self, id: Id) {
         let (r, flags) = self.ids.remove_id(id).expect("`id` is live");
-        self.archetypes.delete_row(&mut self.ids, r);
+        self.archetypes.delete_row(&mut self.ids, r, self.tick);
 
         if flags.contains(EntryFlags::IN_TABLES) {
             for table in self.tables.iter_mut() {
-                table.rows.evict(id);
+                table.rows.evict(id, self.tick);
             }
         }
     }
@@ -947,6 +1107,103 @@ impl Storage {
     #[inline(always)]
     pub fn dead_count(&self) -> u32 {
         self.ids.num_dead()
+    }
+}
+
+/// Ids reserved by [`Storage::reserve`], each in a slot, whose records are
+/// created by filling the slots. A record is live once its slot is filled.
+/// Slots left unfilled when this is dropped become records with no
+/// components.
+pub struct Reserved<'s, const N: usize> {
+    storage: &'s mut Storage,
+    ids: [Id; N],
+    /// Which slots hold a record.
+    placed: [bool; N],
+}
+
+impl<const N: usize> Reserved<'_, N> {
+    /// The id of each slot.
+    #[inline(always)]
+    pub fn ids(&self) -> &[Id; N] {
+        &self.ids
+    }
+
+    /// The id of `slot`, which becomes filled.
+    ///
+    /// # Panics
+    /// Panics if `slot` is out of range or already filled.
+    #[inline]
+    fn fill(&mut self, slot: usize) -> Id {
+        assert!(
+            !mem::replace(&mut self.placed[slot], true),
+            "slot {slot} is already filled"
+        );
+        self.ids[slot]
+    }
+
+    /// Creates the record of `slot`, holding `values`, one per component of
+    /// `S`.
+    ///
+    /// # Panics
+    /// Panics if `slot` is out of range or already filled.
+    #[inline]
+    pub fn insert<S: SetDef>(&mut self, slot: usize, values: ValuesOf<S>) {
+        const { assert_writable::<S::Components>() };
+        let id = self.fill(slot);
+        // SAFETY: `id` is taken and unplaced, `S::id()` is the set of
+        // `S::Components`, and its typed values write each component with a
+        // column in field order.
+        unsafe {
+            self.storage
+                .place(id, S::id(), Typed::<S::Components>(values))
+        };
+    }
+
+    /// Creates the record of each of `slots`, holding its value of `values`.
+    ///
+    /// # Panics
+    /// Panics if a slot is out of range or already filled, before any record
+    /// is created.
+    #[inline]
+    pub fn insert_many<S: SetDef, const K: usize>(
+        &mut self,
+        slots: [usize; K],
+        values: [ValuesOf<S>; K],
+    ) {
+        const { assert_writable::<S::Components>() };
+        for (i, &slot) in slots.iter().enumerate() {
+            assert!(
+                !self.placed[slot] && !slots[..i].contains(&slot),
+                "slot {slot} is already filled"
+            );
+        }
+        let taken = slots.map(|slot| self.fill(slot));
+        // SAFETY: as in `insert`, for every slot.
+        unsafe {
+            self.storage
+                .place_many(S::id(), &taken, values.map(Typed::<S::Components>))
+        };
+    }
+
+    /// Fills every slot left unfilled with a record with no components.
+    #[inline]
+    pub fn finish(self) {}
+}
+
+impl<const N: usize> Drop for Reserved<'_, N> {
+    fn drop(&mut self) {
+        let Storage {
+            ids,
+            archetypes,
+            tick,
+            ..
+        } = self.storage;
+
+        for (&id, &placed) in self.ids.iter().zip(&self.placed) {
+            if !placed {
+                ids.place(id, archetypes.push_root(id, *tick));
+            }
+        }
     }
 }
 

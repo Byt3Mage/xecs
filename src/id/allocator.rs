@@ -189,6 +189,43 @@ impl IdAllocator {
         }
     }
 
+    /// Takes one id per slot of `out`, storing it there: free indices first,
+    /// most recently freed first, then fresh ones. A taken id is neither live
+    /// nor free until `place` gives it a row. No ids are reserved, and every
+    /// taken id is placed before anything else uses the allocator.
+    pub(crate) fn take(&mut self, out: &mut [Id]) -> Result<(), IdsExhausted> {
+        let n = u32::try_from(out.len()).map_err(|_| IdsExhausted)?;
+        self.ensure_available(n)?;
+        for slot in out {
+            *slot = match self.free.pop() {
+                Some(index) => Id::new(index, self.entries[index as usize].version),
+                None => {
+                    let id = Id::new(self.entries.len() as u32, NonZeroU32::MIN);
+                    self.entries.push(Entry {
+                        version: id.version,
+                        archetype: None,
+                        row: 0,
+                        flags: EntryFlags::empty(),
+                    });
+                    id
+                }
+            };
+        }
+        Ok(())
+    }
+
+    /// Makes `id`, taken and not yet placed, live with its row at `r`.
+    #[inline]
+    pub(crate) fn place(&mut self, id: Id, r: IdRecord) {
+        let entry = &mut self.entries[id.index as usize];
+        debug_assert!(
+            (entry.version == id.version) && entry.archetype.is_none(),
+            "place on an id that was not taken: {id}"
+        );
+        entry.archetype = Some(r.archetype);
+        entry.row = r.row;
+    }
+
     /// Allocates a live id whose row `f` creates. No ids are reserved.
     pub(crate) fn new_id(&mut self, f: impl FnOnce(Id) -> IdRecord) -> Result<Id, IdsExhausted> {
         if let Some(&index) = self.free.last() {
@@ -336,5 +373,26 @@ mod tests {
         assert!(reserved.iter().all(|&id| ids.is_alive(id)));
         assert_eq!(ids.num_live(), 4);
         assert_eq!(ids.new_id(|_| record(20)).unwrap().index, 4);
+    }
+
+    #[test]
+    fn taken_ids_take_free_then_fresh_indices_and_live_once_placed() {
+        let mut ids = IdAllocator::new();
+        let a = ids.new_id(|_| record(0)).unwrap();
+        ids.remove_id(a).unwrap();
+
+        let mut taken = [Id::new(0, NonZeroU32::MIN); 3];
+        ids.take(&mut taken).unwrap();
+        assert_eq!(taken[0], Id::new(a.index, a.next_version()));
+        assert_eq!((taken[1].index, taken[2].index), (1, 2));
+        assert!(taken.iter().all(|&id| !ids.is_alive(id)));
+
+        for (row, &id) in taken.iter().enumerate() {
+            ids.place(id, record(row as u32));
+        }
+        assert!(taken.iter().all(|&id| ids.is_alive(id)));
+        assert_eq!(ids.row(taken[2]).unwrap().row, 2);
+        assert_eq!(ids.num_live(), 3);
+        assert_eq!(ids.new_id(|_| record(9)).unwrap().index, 3);
     }
 }

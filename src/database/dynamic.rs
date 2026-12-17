@@ -8,6 +8,7 @@ use crate::{
     schema::{InvalidValue, ShapeId, ShapeKind},
     storage::{
         ComponentId, RegisterError, RelateError, RelationId, RowSource, SetId, TableError, TableId,
+        TableTicks, Tick,
     },
 };
 
@@ -395,5 +396,17 @@ impl Database {
     #[inline]
     pub fn evict_in(&mut self, table: TableId, id: Id) -> Result<bool, TableError> {
         self.storage.evict_in(table, id)
+    }
+
+    /// As [`Storage::table_ticks_in`](crate::Storage::table_ticks_in).
+    #[inline]
+    pub fn table_ticks_in(&self, table: TableId) -> Result<TableTicks<'_>, TableError> {
+        self.storage.table_ticks_in(table)
+    }
+
+    /// As [`Storage::relation_written_in`](crate::Storage::relation_written_in).
+    #[inline]
+    pub fn relation_written_in(&self, rel: RelationId) -> Result<Tick, RelateError> {
+        self.storage.relation_written_in(rel)
     }
 }

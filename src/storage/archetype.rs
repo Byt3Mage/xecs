@@ -146,21 +146,24 @@ impl Archetypes {
         r: IdRecord,
         t: &InsertTransition,
         values: impl RowSource,
+        tick: u64,
     ) {
         if t.dst == r.archetype {
             let data = &mut self.list[r.archetype].data;
             // SAFETY: `r.row` is live, and `t.writes` holds the column of
             // each field of the set with a column, in field order.
             unsafe { values.write(data, &t.writes, r.row) };
+            data.stamp(&t.writes, tick);
             return;
         }
 
         let (src, dst) = self.list.get_2_mut(r.archetype, t.dst);
         // SAFETY: `t.moves` pairs columns holding the same component, and
         // with `t.writes` covers every column of `dst`.
-        let row = unsafe { move_row(ids, r, src, dst, t.dst, &t.moves) };
+        let row = unsafe { move_row(ids, r, src, dst, t.dst, &t.moves, tick) };
         // SAFETY: `row` is within capacity, and `t.writes` is as above.
         unsafe { values.write(&mut dst.data, &t.writes, row) };
+        dst.data.stamp(&t.writes, tick);
     }
 
     /// Moves the row at `r` through `t`, carrying the components it keeps.
@@ -174,6 +177,7 @@ impl Archetypes {
         ids: &mut IdAllocator,
         r: IdRecord,
         t: &RemoveTransition,
+        tick: u64,
     ) {
         if t.dst == r.archetype {
             return;
@@ -181,24 +185,24 @@ impl Archetypes {
         let (src, dst) = self.list.get_2_mut(r.archetype, t.dst);
         // SAFETY: `t.moves` pairs columns holding the same component, and
         // covers every column of `dst`.
-        unsafe { move_row(ids, r, src, dst, t.dst, &t.moves) };
+        unsafe { move_row(ids, r, src, dst, t.dst, &t.moves, tick) };
     }
 
     /// Removes the row at `r`, moving the archetype's last row into its
     /// place.
-    pub(crate) fn delete_row(&mut self, ids: &mut IdAllocator, r: IdRecord) {
-        if let Some(moved) = self.list[r.archetype].data.swap_remove_row(r.row) {
+    pub(crate) fn delete_row(&mut self, ids: &mut IdAllocator, r: IdRecord, tick: u64) {
+        if let Some(moved) = self.list[r.archetype].data.swap_remove_row(r.row, tick) {
             ids.set_location(moved, r);
         }
     }
 
     /// Appends a row for `id` to the root archetype.
     #[inline]
-    pub(crate) fn push_root(&mut self, id: Id) -> IdRecord {
-        let root = &mut self.list[Self::ROOT].data;
-        root.reserve(1);
+    pub(crate) fn push_root(&mut self, id: Id, tick: u64) -> IdRecord {
+        let root = &mut self.list[Self::ROOT];
+        root.data.reserve(1);
         // SAFETY: one row is reserved, and the root archetype has no columns.
-        let row = unsafe { root.push_row(id) };
+        let row = unsafe { root.data.push_row(id, tick) };
         IdRecord {
             archetype: Self::ROOT,
             row,
@@ -222,9 +226,9 @@ impl std::ops::IndexMut<ArchetypeId> for Archetypes {
     }
 }
 
-/// Moves the row at `r` from `src` to `dst`, archetype `dst_id`, copying
-/// the `[source, destination]` column pairs of `moves`. Returns the new row,
-/// whose other columns are uninitialized.
+/// Moves the row at `r` from `src` to `dst`, archetype `dst_id`, at `tick`,
+/// copying the `[source, destination]` column pairs of `moves`. Returns the
+/// new row, whose other columns are uninitialized.
 ///
 /// # Safety
 /// - `r` is live, and `src` is its archetype.
@@ -238,12 +242,13 @@ unsafe fn move_row(
     dst: &mut Archetype,
     dst_id: ArchetypeId,
     moves: &[[u32; 2]],
+    tick: u64,
 ) -> u32 {
     let id = src.data.ids[r.row as usize];
     dst.data.reserve(1);
     // SAFETY: one row is reserved, and the caller writes every column not
     // moved below.
-    let row = unsafe { dst.data.push_row(id) };
+    let row = unsafe { dst.data.push_row(id, tick) };
 
     for &[s, d] in moves {
         let (s, d) = (src.column(s), dst.column(d));
@@ -252,7 +257,7 @@ unsafe fn move_row(
         unsafe { s.data.copy_rows(s.layout.size(), r.row, &d.data, row, 1) };
     }
 
-    if let Some(moved) = src.data.swap_remove_row(r.row) {
+    if let Some(moved) = src.data.swap_remove_row(r.row, tick) {
         ids.set_location(moved, r);
     }
     ids.set_location(

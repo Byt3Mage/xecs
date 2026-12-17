@@ -16,8 +16,8 @@ use crate::{
     schema::{Def, InvalidValue, NameError, Schema, ShapeError, ShapeId, ShapeKind},
     storage::{
         Arity, Component, ComponentDef, ComponentId, FieldDef, RegisterError, RelMut, RelRef,
-        RelateError, Relation, RelationDef, RelationDesc, RelationId, RowStorage, SetDef, Storage,
-        TableDef, TableId, TableRow, ValuesOf,
+        RelateError, Relation, RelationDef, RelationDesc, RelationId, Reserved, RowStorage, SetDef,
+        Storage, TableDef, TableId, TableRow, TableTicks, Tick, ValuesOf,
     },
     utils::IdVec,
 };
@@ -374,6 +374,24 @@ impl Database {
         self.storage.insert_empty()
     }
 
+    /// As [`Storage::tick`].
+    #[inline(always)]
+    pub fn tick(&self) -> Tick {
+        self.storage.tick()
+    }
+
+    /// As [`Storage::advance_tick`].
+    #[inline(always)]
+    pub fn advance_tick(&mut self) -> Tick {
+        self.storage.advance_tick()
+    }
+
+    /// As [`Storage::reserve`].
+    #[inline(always)]
+    pub fn reserve<const N: usize>(&mut self) -> Result<Reserved<'_, N>, IdsExhausted> {
+        self.storage.reserve::<N>()
+    }
+
     /// As [`Storage::insert`].
     #[inline(always)]
     pub fn insert<S: SetDef>(&mut self, values: ValuesOf<S>) -> Result<Id, IdsExhausted> {
@@ -483,6 +501,18 @@ impl Database {
     #[inline(always)]
     pub fn table<T: TableRow>(&self) -> T::Ref<'_> {
         self.storage.table::<T>()
+    }
+
+    /// As [`Storage::table_ticks`].
+    #[inline(always)]
+    pub fn table_ticks<T: TableRow>(&self) -> TableTicks<'_> {
+        self.storage.table_ticks::<T>()
+    }
+
+    /// As [`Storage::relation_written`].
+    #[inline(always)]
+    pub fn relation_written<R: Relation>(&self) -> Tick {
+        self.storage.relation_written::<R>()
     }
 
     /// As [`Storage::table_mut`].

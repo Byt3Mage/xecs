@@ -44,6 +44,10 @@
 ///   them.
 ///   `Mut` adds `row_mut(id)` and `iter_mut()`.
 ///
+/// One row's view, `TableRow::RowRef` or `TableRow::RowMut`, is what
+/// `Row<&T>` and `Row<&mut T>` give in a query. By default it has a
+/// reference per field; with `#[rows]` it is a reference to the whole row.
+///
 /// A relation declares edges from sources to targets, with these
 /// properties, each optional and in any order:
 ///
@@ -495,6 +499,19 @@ macro_rules! schema {
                 __index: $crate::RowIndex<'a>,
             }
 
+            /// One row, read-only: a reference per field.
+            #[derive(Clone, Copy)]
+            pub struct RowRef<'a> {
+                $(pub $field: &'a <$ty as $crate::DataType>::Data,)*
+                __row: ::core::marker::PhantomData<&'a ()>,
+            }
+
+            /// One row: a writable reference per field.
+            pub struct RowMut<'a> {
+                $(pub $field: &'a mut <$ty as $crate::DataType>::Data,)*
+                __row: ::core::marker::PhantomData<&'a mut ()>,
+            }
+
             impl Ref<'_> {
                 $crate::schema!(@columns $name { $($field: $ty),* });
             }
@@ -509,10 +526,13 @@ macro_rules! schema {
             unsafe impl $crate::TableRow for $name {
                 type Ref<'a> = Ref<'a>;
                 type Mut<'a> = Mut<'a>;
+                type RowRef<'a> = RowRef<'a>;
+                type RowMut<'a> = RowMut<'a>;
 
                 #[doc(hidden)]
                 const KEY: &'static $crate::TableKey =
-                    $crate::schema!(@key [$($ns)::+] [$($alias)*] [$df] Columns $name { $($field: $ty),* });
+                $crate::schema!(@key [$($ns)::+] [$($alias)*] [$df] Columns $name { $($field: $ty),* });
+
 
                 #[allow(unused_mut, unused_variables, unused_assignments)]
                 unsafe fn view<'a>(data: &'a $crate::TableData, index: $crate::RowIndex<'a>) -> Ref<'a> {
@@ -536,6 +556,33 @@ macro_rules! schema {
                         Mut {
                             $($field: { col += 1; $crate::ColMut(data.slice_mut(col - 1)) },)*
                             __index: index,
+                        }
+                    }
+                }
+
+                #[allow(unused_mut, unused_variables, unused_assignments)]
+                unsafe fn row<'a>(data: &'a $crate::TableData, row: u32) -> RowRef<'a> {
+                    let mut col = 0;
+                    // SAFETY: column `i` stores field `i`, and `row` is a row
+                    // of the table.
+                    unsafe {
+                        RowRef {
+                            $($field: { col += 1; data.at(col - 1, row) },)*
+                            __row: ::core::marker::PhantomData,
+                        }
+                    }
+                }
+
+                #[allow(unused_mut, unused_variables, unused_assignments)]
+                unsafe fn row_mut<'a>(data: &'a $crate::TableData, row: u32) -> RowMut<'a> {
+                    let mut col = 0;
+                    // SAFETY: column `i` stores field `i`, each field is
+                    // reached once, and the caller guarantees nothing else
+                    // accesses the row.
+                    unsafe {
+                        RowMut {
+                            $($field: { col += 1; data.at_mut(col - 1, row) },)*
+                            __row: ::core::marker::PhantomData,
                         }
                     }
                 }
@@ -586,10 +633,24 @@ macro_rules! schema {
             unsafe impl $crate::TableRow for $name {
                 type Ref<'a> = Ref<'a>;
                 type Mut<'a> = Mut<'a>;
+                type RowRef<'a> = &'a $name;
+                type RowMut<'a> = &'a mut $name;
 
                 #[doc(hidden)]
                 const KEY: &'static $crate::TableKey =
                     $crate::schema!(@key [$($ns)::+] [$($alias)*] [$df] Rows $name { $($field: $ty),+ });
+
+                unsafe fn row<'a>(data: &'a $crate::TableData, row: u32) -> &'a $name {
+                    // SAFETY: column 0 stores whole rows, and `row` is a row
+                    // of the table.
+                    unsafe { data.at(0, row) }
+                }
+
+                unsafe fn row_mut<'a>(data: &'a $crate::TableData, row: u32) -> &'a mut $name {
+                    // SAFETY: column 0 stores whole rows, and the caller
+                    // guarantees nothing else accesses the row.
+                    unsafe { data.at_mut(0, row) }
+                }
 
                 unsafe fn view<'a>(data: &'a $crate::TableData, index: $crate::RowIndex<'a>) -> Ref<'a> {
                     Ref {

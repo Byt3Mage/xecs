@@ -18,7 +18,9 @@ fn template(src: &str) -> FlatTemplate {
 fn error(src: &str) -> String {
     let expanded = parse(src).and_then(|f| {
         expand(&f)?;
-        f.templates.iter().try_for_each(|t| expand_template(t).map(drop))
+        f.templates
+            .iter()
+            .try_for_each(|t| expand_template(t).map(drop))
     });
     match expanded {
         Ok(()) => panic!("expected an error"),
@@ -518,10 +520,7 @@ fn template_names_do_not_see_the_file() {
 
 #[test]
 fn template_errors() {
-    assert_eq!(
-        error("template t() { A: $b }"),
-        "1:20: no parameter `$b`"
-    );
+    assert_eq!(error("template t() { A: $b }"), "1:20: no parameter `$b`");
     assert_eq!(
         error("template t($a: f32) { A: $a * 2 }"),
         "1:27: `$a` stands for a whole value; it cannot be computed with"

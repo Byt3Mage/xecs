@@ -19,6 +19,9 @@ pub enum Target {
     Component(&'static ComponentKey),
     /// A whole table.
     Table(&'static TableKey),
+    /// The rows of a table joined with each matched row by its id: the same
+    /// data as the whole table, but reached one id at a time.
+    TableRows(&'static TableKey),
     /// A whole relation: its edges, its payloads, and its component on every
     /// id.
     Relation(&'static RelationKey),
@@ -29,23 +32,39 @@ impl Target {
     const fn path(self) -> &'static str {
         match self {
             Self::Component(k) => k.path(),
-            Self::Table(k) => k.path(),
+            Self::Table(k) | Self::TableRows(k) => k.path(),
             Self::Relation(k) => k.path(),
         }
+    }
+
+    /// The table the target reaches, if any.
+    const fn table(self) -> Option<&'static TableKey> {
+        match self {
+            Self::Table(k) | Self::TableRows(k) => Some(k),
+            Self::Component(_) | Self::Relation(_) => None,
+        }
+    }
+
+    /// Whether the target is reached one matched row at a time, so two
+    /// queries matching no archetype in common reach disjoint parts of it.
+    const fn per_row(self) -> bool {
+        matches!(self, Self::Component(_) | Self::TableRows(_))
     }
 
     /// The component the target reaches, if any.
     const fn component(self) -> Option<&'static ComponentKey> {
         match self {
             Self::Component(k) => Some(k),
-            Self::Table(_) => None,
+            Self::Table(_) | Self::TableRows(_) => None,
             Self::Relation(k) => Some(k.component()),
         }
     }
 
     const fn same(self, other: Self) -> bool {
+        if let (Some(a), Some(b)) = (self.table(), other.table()) {
+            return str_eq(a.path(), b.path());
+        }
         match (self, other) {
-            (Self::Table(a), Self::Table(b)) => str_eq(a.path(), b.path()),
             (Self::Relation(a), Self::Relation(b)) => str_eq(a.path(), b.path()),
             _ => match (self.component(), other.component()) {
                 (Some(a), Some(b)) => str_eq(a.path(), b.path()),
@@ -104,7 +123,7 @@ pub(crate) const fn check(access: &Access) {
 /// Fails compilation of every instantiation where one of `terms` fails
 /// `check`, or where a target written by one term is accessed by another.
 /// Two terms whose matches cannot hold for the same archetype may access the
-/// same component of their rows.
+/// same component, or table rows, of their rows.
 pub(crate) const fn check_combined(terms: &[Term]) {
     let mut i = 0;
     while i < terms.len() {
@@ -119,7 +138,7 @@ pub(crate) const fn check_combined(terms: &[Term]) {
 }
 
 /// Fails compilation where `a` and `b` access one target and either writes
-/// it, unless it is a component of their rows and their matches are
+/// it, unless both reach it one matched row at a time and their matches are
 /// disjoint.
 const fn check_pair(a: &Term, b: &Term) {
     let (a_leaves, a_len) = leaves(&a.access);
@@ -133,9 +152,7 @@ const fn check_pair(a: &Term, b: &Term) {
             if let (Some((x, x_writes)), Some((y, y_writes))) = (a_leaves[i], b_leaves[j])
                 && (x_writes || y_writes)
                 && x.same(y)
-                && !(disjoint
-                    && matches!(x, Target::Component(_))
-                    && matches!(y, Target::Component(_)))
+                && !(disjoint && x.per_row() && y.per_row())
             {
                 panic!("{}", x.path());
             }

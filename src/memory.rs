@@ -1,6 +1,7 @@
 use std::{
     alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc},
     ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::Id;
@@ -183,6 +184,8 @@ impl RawBlock {
 pub(crate) struct Column {
     pub(crate) data: RawBlock,
     pub(crate) layout: RowLayout,
+    /// The tick of the last write to any value of the column.
+    written: AtomicU64,
 }
 
 // SAFETY: a column uniquely owns its allocation, and holds only values of
@@ -197,7 +200,20 @@ impl Column {
         Self {
             data: layout.new_block(),
             layout,
+            written: AtomicU64::new(0),
         }
+    }
+
+    /// Records a write to the column at `tick`.
+    #[inline(always)]
+    pub(crate) fn stamp(&self, tick: u64) {
+        self.written.store(tick, Ordering::Relaxed);
+    }
+
+    /// The tick of the last write to the column.
+    #[inline(always)]
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
     }
 
     /// The value slot at `row`.
@@ -228,6 +244,8 @@ impl Column {
 pub struct TableData {
     pub(crate) ids: Vec<Id>,
     pub(crate) columns: Box<[Column]>,
+    /// The tick of the last row added or removed.
+    rows: u64,
 }
 
 impl TableData {
@@ -235,6 +253,38 @@ impl TableData {
         Self {
             ids: vec![],
             columns,
+            rows: 0,
+        }
+    }
+
+    /// The tick of the last row added or removed.
+    #[inline(always)]
+    pub(crate) fn rows_written(&self) -> u64 {
+        self.rows
+    }
+
+    /// The latest tick of the rows and every column.
+    #[inline]
+    pub(crate) fn latest(&self) -> u64 {
+        self.columns
+            .iter()
+            .map(Column::written)
+            .fold(self.rows, u64::max)
+    }
+
+    /// Records a write at `tick` to each column of `cols`.
+    #[inline(always)]
+    pub(crate) fn stamp(&self, cols: &[u32], tick: u64) {
+        for &col in cols {
+            self.columns[col as usize].stamp(tick);
+        }
+    }
+
+    /// Records a write at `tick` to every column.
+    #[inline(always)]
+    pub(crate) fn stamp_all(&self, tick: u64) {
+        for column in &self.columns {
+            column.stamp(tick);
         }
     }
 
@@ -286,6 +336,31 @@ impl TableData {
         }
     }
 
+    /// The value of column `col` at `row`.
+    ///
+    /// # Safety
+    /// Column `col` stores `T`, and `row` is a row of the table.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn at<T>(&self, col: usize, row: u32) -> &T {
+        // SAFETY: the column holds an initialized `T` at `row`.
+        unsafe { self.columns[col].row(row).cast().as_ref() }
+    }
+
+    /// The value of column `col` at `row`, writable.
+    ///
+    /// # Safety
+    /// Column `col` stores `T`, `row` is a row of the table, and nothing
+    /// else accesses the value while the result lives.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn at_mut<T>(&self, col: usize, row: u32) -> &mut T {
+        // SAFETY: the column holds an initialized `T` at `row`, and the
+        // caller guarantees exclusive access.
+        unsafe { self.columns[col].row(row).cast().as_mut() }
+    }
+
     /// Ensure all columns have capacity for at least `additional` more rows.
     /// Column capacity always equals `ids.capacity()`.
     #[inline(always)]
@@ -302,16 +377,18 @@ impl TableData {
         }
     }
 
-    /// Append a row slot for `id`. Columns are uninitialized at the new row.
+    /// Append a row slot for `id` at `tick`. Columns are uninitialized at the
+    /// new row.
     ///
     /// Returns the new row index.
     ///
     /// # Safety
     /// - The archetype has capacity for one more row (see [`reserve`](Self::reserve)).
     /// - Caller must initialize every column at the returned row before any read.
-    pub(crate) unsafe fn push_row(&mut self, id: Id) -> u32 {
+    pub(crate) unsafe fn push_row(&mut self, id: Id, tick: u64) -> u32 {
         let row = self.len();
         self.ids.push(id);
+        self.rows = tick;
         row
     }
 
@@ -322,8 +399,9 @@ impl TableData {
     ///
     /// # Panics
     /// Panics if `row` is out of bounds.
-    pub(crate) fn swap_remove_row(&mut self, row: u32) -> Option<Id> {
+    pub(crate) fn swap_remove_row(&mut self, row: u32, tick: u64) -> Option<Id> {
         let _ = self.ids.swap_remove(row as usize);
+        self.rows = tick;
         let last = self.len();
 
         if row == last {

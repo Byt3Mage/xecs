@@ -9,7 +9,7 @@ use crate::{
     macros::declare_id,
     memory::{Column, RowLayout, TableData},
     schema::{DefaultFn, Shape},
-    storage::component::unassigned,
+    storage::{Tick, component::unassigned},
     utils::KeySlot,
 };
 
@@ -22,6 +22,32 @@ pub enum RowStorage {
     Columns,
     /// One column of whole rows. Reading a whole row reads one place.
     Rows,
+}
+
+/// The ticks of one table: of the last row added or removed, and of the
+/// last write to each column. Columns are in field order, or one column of
+/// whole rows.
+#[derive(Clone, Copy)]
+pub struct TableTicks<'a>(pub(crate) &'a TableData);
+
+impl TableTicks<'_> {
+    /// The tick of the last row added or removed.
+    #[inline]
+    pub fn rows(&self) -> Tick {
+        Tick(self.0.rows_written())
+    }
+
+    /// The tick of the last write to column `col`.
+    #[inline]
+    pub fn column(&self, col: usize) -> Option<Tick> {
+        self.0.columns.get(col).map(|c| Tick(c.written()))
+    }
+
+    /// The latest tick of the rows and every column.
+    #[inline]
+    pub fn latest(&self) -> Tick {
+        Tick(self.0.latest())
+    }
 }
 
 /// One field of a table's row: where it lies and how it is laid out.
@@ -196,17 +222,23 @@ pub static TABLE_KEYS: [&'static TableKey];
 /// The row type of a table declared with `schema!`.
 ///
 /// `Ref` and `Mut` view the whole table, with methods finding rows by id.
+/// `RowRef` and `RowMut` view one row.
 ///
 /// # Safety
 /// - `KEY` is in `TABLE_KEYS`. Its row layout is `Self`'s, and its fields
 ///   are `Self`'s fields, in order, each at its offset with its layout.
-/// - `view` and `view_mut` read the columns as `KEY` stores them: column `i`
-///   holds field `i`, or column 0 holds whole rows.
+/// - `view`, `view_mut`, `row`, and `row_mut` read the columns as `KEY`
+///   stores them: column `i` holds field `i`, or column 0 holds whole rows.
+/// - `row` and `row_mut` reach only the given row.
 pub unsafe trait TableRow: Copy + 'static {
     /// The table, read-only.
     type Ref<'a>;
     /// The table, with writable columns.
     type Mut<'a>;
+    /// One row, read-only.
+    type RowRef<'a>;
+    /// One row, writable.
+    type RowMut<'a>;
 
     #[doc(hidden)]
     const KEY: &'static TableKey;
@@ -221,6 +253,17 @@ pub unsafe trait TableRow: Copy + 'static {
     /// columns while the result lives.
     #[doc(hidden)]
     unsafe fn view_mut<'a>(data: &'a TableData, index: RowIndex<'a>) -> Self::Mut<'a>;
+
+    /// # Safety
+    /// `data` is this table's, and `row` is one of its rows.
+    #[doc(hidden)]
+    unsafe fn row<'a>(data: &'a TableData, row: u32) -> Self::RowRef<'a>;
+
+    /// # Safety
+    /// `data` is this table's, `row` is one of its rows, and nothing else
+    /// accesses the row while the result lives.
+    #[doc(hidden)]
+    unsafe fn row_mut<'a>(data: &'a TableData, row: u32) -> Self::RowMut<'a>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -398,6 +441,12 @@ impl TableRows {
         unsafe { T::view_mut(&self.data, self.index()) }
     }
 
+    /// The rows' storage, for their ticks.
+    #[inline(always)]
+    pub(crate) fn data(&self) -> &TableData {
+        &self.data
+    }
+
     /// Copies the row at `src` into `id`'s row, adding one when the table
     /// holds none for `id`.
     ///
@@ -405,18 +454,20 @@ impl TableRows {
     /// - `def` is the table's definition.
     /// - `src` points to one valid row, laid out as `def` describes.
     #[inline(always)]
-    pub(crate) unsafe fn put(&mut self, def: TableDef<'_>, id: Id, src: *const u8) {
+    pub(crate) unsafe fn put(&mut self, def: TableDef<'_>, id: Id, src: *const u8, tick: u64) {
         let row = match self.index.get(id) {
             Some(row) => row,
             None => {
                 self.data.reserve(1);
                 // SAFETY: one row is reserved, and every column is written
                 // below.
-                let row = unsafe { self.data.push_row(id) };
+                let row = unsafe { self.data.push_row(id, tick) };
                 self.index.insert(id, row);
                 row
             }
         };
+
+        self.data.stamp_all(tick);
 
         match def.storage {
             RowStorage::Rows => {
@@ -512,11 +563,11 @@ impl TableRows {
 
     /// Removes `id`'s row, moving the last row into its place. Returns
     /// whether the table held a row for `id`.
-    pub(crate) fn evict(&mut self, id: Id) -> bool {
+    pub(crate) fn evict(&mut self, id: Id, tick: u64) -> bool {
         let Some(row) = self.index.get(id) else {
             return false;
         };
-        if let Some(moved) = self.data.swap_remove_row(row) {
+        if let Some(moved) = self.data.swap_remove_row(row, tick) {
             self.index.insert(moved, row);
         }
         self.index.remove(id.index);

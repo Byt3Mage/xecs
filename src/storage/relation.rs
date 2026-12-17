@@ -1,4 +1,10 @@
-use std::{alloc::Layout, marker::PhantomData, mem, ptr::NonNull};
+use std::{
+    alloc::Layout,
+    marker::PhantomData,
+    mem,
+    ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::{
     id::{
@@ -507,6 +513,8 @@ pub(crate) struct RelationRecord {
     forward: Lists,
     /// The sources of each target.
     reverse: Lists,
+    /// The tick of the last edge added or removed, or payload written.
+    written: AtomicU64,
 }
 
 impl RelationRecord {
@@ -518,7 +526,20 @@ impl RelationRecord {
             component,
             forward: Lists::new(def.edge().layout),
             reverse: Lists::new(Layout::new::<Id>()),
+            written: AtomicU64::new(0),
         }
+    }
+
+    /// Records a write to the relation at `tick`.
+    #[inline(always)]
+    pub(crate) fn stamp(&self, tick: u64) {
+        self.written.store(tick, Ordering::Relaxed);
+    }
+
+    /// The tick of the last write to the relation.
+    #[inline(always)]
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
     }
 }
 
@@ -571,7 +592,9 @@ impl Storage {
             return Err(RelateError::Cycle);
         }
 
-        if let Some(e) = self.find_edge(rel, def, src, tgt) {
+        self.relations[rel].stamp(self.tick);
+
+        if let Some(e) = self.find_edge_mut(rel, def, src, tgt) {
             // SAFETY: `e` is an edge, and `payload` is as the caller states.
             unsafe { edge.write_payload(e, payload) };
             return Ok(());
@@ -620,7 +643,9 @@ impl Storage {
             return false;
         }
         self.remove_edge(rel, def, src, tgt);
-        self.relations[rel].reverse.remove(tgt, src);
+        let record = &mut self.relations[rel];
+        record.reverse.remove(tgt, src);
+        record.stamp(self.tick);
         true
     }
 
@@ -672,6 +697,37 @@ impl Storage {
                 .component_ptr(record.component, src)
                 // SAFETY: an edge starts with its target.
                 .filter(|e| unsafe { e.cast::<Id>().read() } == tgt),
+            Arity::Many => record.forward.find(src, tgt),
+        }
+    }
+
+    /// The edge from `src` to `tgt` in `rel`, for writing its payload. With
+    /// one target per source, the edge column is stamped.
+    ///
+    /// `def` is `rel`'s definition.
+    #[inline(always)]
+    pub(crate) fn find_edge_mut(
+        &self,
+        rel: RelationId,
+        def: RelationDef,
+        src: Id,
+        tgt: Id,
+    ) -> Option<NonNull<u8>> {
+        let record = &self.relations[rel];
+        match def.desc.targets {
+            Arity::One => {
+                let r = self.ids.row(src).ok()?;
+                let archetype = &self.archetypes[r.archetype];
+                let column = archetype.column(archetype.column_index(record.component)?);
+                // SAFETY: `r.row` is a live row of the archetype.
+                let e = unsafe { column.row(r.row) };
+                // SAFETY: an edge starts with its target.
+                if unsafe { e.cast::<Id>().read() } != tgt {
+                    return None;
+                }
+                column.stamp(self.tick);
+                Some(e)
+            }
             Arity::Many => record.forward.find(src, tgt),
         }
     }
@@ -822,7 +878,11 @@ impl Storage {
 
             ids.clear();
             ids.extend_from_slice(self.sources(rel, id));
-            self.relations[rel].reverse.clear(id);
+            let record = &mut self.relations[rel];
+            record.reverse.clear(id);
+            if (len > 0) || !ids.is_empty() {
+                record.stamp(self.tick);
+            }
             match def.desc.on_target_delete {
                 OnDelete::Remove => {
                     for &s in &ids {
@@ -917,6 +977,7 @@ impl<'a, R: Relation> RelMut<'a, R> {
     /// Nothing else accesses `R`'s edges while the result lives.
     #[inline(always)]
     pub(crate) unsafe fn new(storage: &'a Storage) -> Self {
+        storage.relations[R::RELATION.id()].stamp(storage.tick);
         Self {
             // SAFETY: forwarded from the caller.
             inner: unsafe { RelRef::new(storage) },
@@ -948,7 +1009,7 @@ impl<'a, R: Relation> RelMut<'a, R> {
         let e = self
             .inner
             .storage
-            .find_edge(self.inner.rel, def, src, tgt)?;
+            .find_edge_mut(self.inner.rel, def, src, tgt)?;
         // SAFETY: the edge is an `Edge<R::Payload>`, nothing else accesses it,
         // and `self` is borrowed uniquely while the payload lives.
         Some(unsafe { &mut e.cast::<Edge<R::Payload>>().as_mut().payload })
