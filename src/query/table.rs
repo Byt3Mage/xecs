@@ -1,14 +1,14 @@
 use std::marker::PhantomData;
 
 use crate::{
+    db::{Database, RowStore},
     id::Id,
     query::{
-        GetError, Query, QueryGetError, StorageMismatch,
+        DatabaseMismatch, GetError, Query, QueryGetError,
         access::{self, Access},
         data::{QueryData, ReadOnlyData, Row, RowAccess},
         filter::QueryFilter,
     },
-    storage::{RowStore, Storage},
 };
 
 /// A query driven by the rows of a store, walked in the store's order. Each
@@ -27,11 +27,11 @@ impl<A: RowAccess, D: QueryData, F: QueryFilter> TableQuery<A, D, F> {
     /// Everything the query reads and writes.
     pub(crate) const ACCESS: Access = Access::All(&[A::ACCESS, D::ACCESS]);
 
-    /// Creates an empty query for `storage`.
-    pub fn new(storage: &(impl AsRef<Storage> + ?Sized)) -> Self {
+    /// Creates an empty query for `db`.
+    pub fn new(db: &Database) -> Self {
         const { access::check(&Self::ACCESS) };
         Self {
-            query: Query::new(storage),
+            query: Query::new(db),
             fetches: vec![],
             marker: PhantomData,
         }
@@ -39,28 +39,28 @@ impl<A: RowAccess, D: QueryData, F: QueryFilter> TableQuery<A, D, F> {
 
     /// Checks every archetype created since the last update.
     #[inline]
-    pub(crate) fn update(&mut self, storage: &Storage) -> Result<(), StorageMismatch> {
-        self.query.update(storage)
+    pub(crate) fn update(&mut self, db: &Database) -> Result<(), DatabaseMismatch> {
+        self.query.update(db)
     }
 
     /// Calls `f` with the row and item of every row whose id matches.
     ///
     /// # Safety
     /// The caller holds the access `ACCESS` reports for `'w`, and this query
-    /// was updated against `storage`.
+    /// was updated against `db`.
     pub(crate) unsafe fn run<'w>(
         &mut self,
-        storage: &'w Storage,
+        db: &'w Database,
         mut f: impl FnMut((A::Value<'w>, D::Value<'w>)),
     ) {
-        A::begin(storage);
-        let store = A::Store::store(storage);
+        A::begin(db);
+        let store = A::Store::store(db);
         let Self { query, fetches, .. } = self;
         fetches.clear();
         fetches.resize(query.matched.len(), None);
 
         let visit = |id: Id, slot| {
-            let r = storage.ids.row(id).expect("a store holds rows of live ids");
+            let r = db.ids.row(id).expect("a store holds rows of live ids");
             let Some(&Some(m)) = query.slots.get(r.archetype.index()) else {
                 return;
             };
@@ -69,7 +69,7 @@ impl<A: RowAccess, D: QueryData, F: QueryFilter> TableQuery<A, D, F> {
                 None => {
                     let (aid, state) = query.matched[m as usize];
                     // SAFETY: `state` was resolved for this archetype.
-                    let fetch = unsafe { D::fetch(state, storage, &storage.archetypes[aid]) };
+                    let fetch = unsafe { D::fetch(state, db, &db.archetypes[aid]) };
                     fetches[m as usize] = Some(fetch);
                     fetch
                 }
@@ -93,18 +93,18 @@ impl<A: RowAccess, D: QueryData, F: QueryFilter> TableQuery<A, D, F> {
     ///
     /// # Safety
     /// The caller holds the access `ACCESS` reports for `'w`, and this query
-    /// was updated against `storage`.
+    /// was updated against `db`.
     pub(crate) unsafe fn get_row<'w>(
         &self,
-        storage: &'w Storage,
+        db: &'w Database,
         id: Id,
     ) -> Result<(A::Value<'w>, D::Value<'w>), GetError> {
-        let store = A::Store::store(storage);
+        let store = A::Store::store(db);
         // SAFETY: the store is valid.
         let slot = unsafe { A::Store::find(store, id) }.ok_or(GetError::NoMatch)?;
         // SAFETY: forwarded from the caller.
-        let value = unsafe { self.query.get_row(storage, id) }?;
-        A::begin(storage);
+        let value = unsafe { self.query.get_row(db, id) }?;
+        A::begin(db);
         // SAFETY: `slot` is `id`'s row, and the caller holds `A`'s access.
         Ok((unsafe { A::get(store, slot) }, value))
     }
@@ -113,14 +113,13 @@ impl<A: RowAccess, D: QueryData, F: QueryFilter> TableQuery<A, D, F> {
     /// item lives for one call.
     pub fn each(
         &mut self,
-        storage: &mut (impl AsMut<Storage> + ?Sized),
+        db: &mut Database,
         f: impl for<'r> FnMut((A::Value<'r>, D::Value<'r>)),
-    ) -> Result<(), StorageMismatch> {
-        let storage = storage.as_mut();
-        self.update(storage)?;
-        // SAFETY: `storage` is borrowed uniquely, and each item is used only
+    ) -> Result<(), DatabaseMismatch> {
+        self.update(db)?;
+        // SAFETY: `db` is borrowed uniquely, and each item is used only
         // until the next is produced.
-        unsafe { self.run(storage, f) };
+        unsafe { self.run(db, f) };
         Ok(())
     }
 
@@ -128,46 +127,43 @@ impl<A: RowAccess, D: QueryData, F: QueryFilter> TableQuery<A, D, F> {
     /// through a shared borrow.
     pub fn read<'w>(
         &mut self,
-        storage: &'w (impl AsRef<Storage> + ?Sized),
+        db: &'w Database,
         f: impl FnMut((A::Value<'w>, D::Value<'w>)),
-    ) -> Result<(), StorageMismatch>
+    ) -> Result<(), DatabaseMismatch>
     where
         Row<A>: ReadOnlyData,
         D: ReadOnlyData,
     {
-        let storage = storage.as_ref();
-        self.update(storage)?;
+        self.update(db)?;
         // SAFETY: the query only reads.
-        unsafe { self.run(storage, f) };
+        unsafe { self.run(db, f) };
         Ok(())
     }
 
     /// The row and item of `id`, through a shared borrow.
     pub fn get<'w>(
         &mut self,
-        storage: &'w (impl AsRef<Storage> + ?Sized),
+        db: &'w Database,
         id: Id,
     ) -> Result<(A::Value<'w>, D::Value<'w>), QueryGetError>
     where
         Row<A>: ReadOnlyData,
         D: ReadOnlyData,
     {
-        let storage = storage.as_ref();
-        self.update(storage)?;
+        self.update(db)?;
         // SAFETY: the query only reads, and it was just updated.
-        Ok(unsafe { self.get_row(storage, id)? })
+        Ok(unsafe { self.get_row(db, id)? })
     }
 
     /// The row and item of `id`.
     pub fn get_mut<'w>(
         &mut self,
-        storage: &'w mut (impl AsMut<Storage> + ?Sized),
+        db: &'w mut Database,
         id: Id,
     ) -> Result<(A::Value<'w>, D::Value<'w>), QueryGetError> {
-        let storage = storage.as_mut();
-        self.update(storage)?;
-        // SAFETY: `storage` is borrowed uniquely for `'w`, and the query was
+        self.update(db)?;
+        // SAFETY: `db` is borrowed uniquely for `'w`, and the query was
         // just updated.
-        Ok(unsafe { self.get_row(storage, id)? })
+        Ok(unsafe { self.get_row(db, id)? })
     }
 }

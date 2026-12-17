@@ -3,7 +3,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{id::Id, storage::ArchetypeId};
+use crate::{db::ArchetypeId, id::Id};
 
 /// Error returned if accessing an [IdRecord] fails
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]

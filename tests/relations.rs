@@ -1,9 +1,6 @@
 use std::error::Error;
 
-use xecs::{
-    Arity, CommandBuffer, Cycles, Database, DynamicError, Id, OnDelete, Query, Rel, RelateError,
-    Relation, RelationDesc, RowBuf, Storage, With, schema,
-};
+use xecs::{Catalog, CommandBuffer, Database, Id, Query, Rel, RelateError, Relation, With, schema};
 
 schema! {
     namespace test::relations;
@@ -19,11 +16,11 @@ schema! {
     pub relation Rates { targets: one, payload: u32 }
 }
 
-fn ids<const N: usize>(ecs: &mut Storage) -> [Id; N] {
+fn ids<const N: usize>(ecs: &mut Database) -> [Id; N] {
     ecs.insert_n::<N, Pos>(|i, _| i as f32).unwrap()
 }
 
-fn targets_of<R: Relation>(ecs: &Storage, id: Id) -> Vec<Id> {
+fn targets_of<R: Relation>(ecs: &Database, id: Id) -> Vec<Id> {
     ecs.relation::<R>()
         .edges(id)
         .iter()
@@ -33,7 +30,7 @@ fn targets_of<R: Relation>(ecs: &Storage, id: Id) -> Vec<Id> {
 
 #[test]
 fn one_target_edges_are_components() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let [a, b, c] = ids::<3>(&mut ecs);
 
     ecs.relate::<ReportsTo>(a, b)?;
@@ -57,25 +54,28 @@ fn one_target_edges_are_components() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn forbidden_cycles_are_rejected() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let [a, b, c] = ids::<3>(&mut ecs);
 
     assert!(matches!(
         ecs.relate::<ReportsTo>(a, a),
-        Err(RelateError::Cycle)
+        Err(RelateError::FormsCycle)
     ));
     ecs.relate::<ReportsTo>(a, b)?;
     ecs.relate::<ReportsTo>(b, c)?;
     assert!(matches!(
         ecs.relate::<ReportsTo>(c, a),
-        Err(RelateError::Cycle)
+        Err(RelateError::FormsCycle)
     ));
     assert!(!ecs.has::<ReportsTo>(c)?);
 
     ecs.relate::<Links>(a, b)?;
     ecs.relate::<Links>(a, c)?;
     ecs.relate::<Links>(c, b)?;
-    assert!(matches!(ecs.relate::<Links>(b, a), Err(RelateError::Cycle)));
+    assert!(matches!(
+        ecs.relate::<Links>(b, a),
+        Err(RelateError::FormsCycle)
+    ));
     ecs.relate::<Links>(b, b).unwrap_err();
     assert!(targets_of::<Links>(&ecs, b).is_empty());
 
@@ -84,7 +84,7 @@ fn forbidden_cycles_are_rejected() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn many_target_lists_keep_order_and_payloads() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let [s, t0, t1, t2, t3] = ids::<5>(&mut ecs);
 
     for (i, &t) in [t0, t1, t2, t3].iter().enumerate() {
@@ -123,7 +123,7 @@ fn many_target_lists_keep_order_and_payloads() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn lists_survive_growth_and_reuse() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let sources = ids::<8>(&mut ecs);
     let targets = ids::<40>(&mut ecs);
     let mut model: Vec<Vec<(Id, f32)>> = vec![Vec::new(); sources.len()];
@@ -179,7 +179,7 @@ fn lists_survive_growth_and_reuse() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn one_source_per_target_replaces_the_source() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let [a, b, item] = ids::<3>(&mut ecs);
 
     ecs.relate::<Owns>(a, item)?;
@@ -195,7 +195,7 @@ fn one_source_per_target_replaces_the_source() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn payloads_default_to_the_relation() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let [a, b] = ids::<2>(&mut ecs);
 
     ecs.relate::<ReportsTo>(a, b)?;
@@ -209,10 +209,10 @@ fn payloads_default_to_the_relation() -> Result<(), Box<dyn Error>> {
     *ecs.relation_mut::<Rates>().payload_mut(a, b).unwrap() += 1;
     assert_eq!(ecs.relation::<Rates>().payload(a, b), Some(&6));
 
-    let db = Database::new();
+    let catalog = Catalog::get();
     assert_eq!(
-        db.schema().find_relation("test::relations::Likes"),
-        db.schema().find_relation("test::relations::Rates")
+        catalog.find("test::relations::Likes"),
+        catalog.find("test::relations::Rates")
     );
 
     Ok(())
@@ -220,7 +220,7 @@ fn payloads_default_to_the_relation() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn deleting_a_target_removes_edges() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let [a, b, c] = ids::<3>(&mut ecs);
 
     ecs.relate::<ReportsTo>(a, c)?;
@@ -252,7 +252,7 @@ fn deleting_a_target_removes_edges() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn deleting_a_target_deletes_its_sources() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let [root, mid, leaf, other, stray] = ids::<5>(&mut ecs);
 
     ecs.relate::<PartOf>(mid, root)?;
@@ -271,141 +271,8 @@ fn deleting_a_target_deletes_its_sources() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn relation_components_are_not_written_directly() -> Result<(), Box<dyn Error>> {
-    let mut db = Database::new();
-    let a = db.insert::<Pos>(1.0)?;
-    let rel = db
-        .schema()
-        .find_relation("test::relations::Supplies")
-        .unwrap();
-    let c = db.storage().relation_component(rel).unwrap();
-
-    let mut row = RowBuf::new();
-    row.put(c, &[])?;
-    assert_eq!(db.write_row(a, &row), Err(DynamicError::Managed(c)));
-    assert_eq!(db.remove_components(a, &[c]), Err(DynamicError::Managed(c)));
-
-    Ok(())
-}
-
-#[test]
-fn runtime_relations_take_bytes() -> Result<(), Box<dyn Error>> {
-    let mut db = Database::new();
-    let [a, b, c] = ids::<3>(db.storage_mut());
-
-    let u64_shape = db.schema_mut().shape_of::<u64>();
-    let u16_shape = db.schema_mut().shape_of::<u16>();
-    let likes = db.declare_relation(
-        "test::relations::Rt",
-        &[],
-        RelationDesc {
-            targets: Arity::One,
-            sources: Arity::Many,
-            cycles: Cycles::Forbidden,
-            on_target_delete: OnDelete::Remove,
-        },
-        u64_shape,
-        None,
-    )?;
-    let near = db.declare_relation(
-        "test::relations::Near",
-        &[],
-        RelationDesc {
-            targets: Arity::Many,
-            sources: Arity::Many,
-            cycles: Cycles::Allowed,
-            on_target_delete: OnDelete::Remove,
-        },
-        u16_shape,
-        None,
-    )?;
-    assert_eq!(
-        db.schema().find_relation("test::relations::Rt"),
-        Some(likes)
-    );
-
-    db.relate_in(likes, a, b, &7u64.to_ne_bytes())?;
-    db.relate_in(near, a, b, &1u16.to_ne_bytes())?;
-    db.relate_in(near, a, c, &2u16.to_ne_bytes())?;
-    assert_eq!(
-        db.relate_in(likes, b, a, &0u64.to_ne_bytes()),
-        Err(DynamicError::Cycle)
-    );
-    assert!(matches!(
-        db.relate_in(near, a, b, &[0]),
-        Err(DynamicError::Invalid(_))
-    ));
-
-    let mut bytes = Vec::new();
-    let edge = |db: &Database, rel| {
-        let shape = db.schema().relation_edge(rel).unwrap();
-        db.schema().shape(shape).unwrap().size()
-    };
-    assert_eq!(edge(&db, likes), 16);
-    assert_eq!(db.read_edges(likes, a, &mut bytes)?, 1);
-    assert_eq!(&bytes[8..], &7u64.to_ne_bytes());
-    assert_eq!(db.sources_in(likes, b)?, &[a]);
-
-    let size = edge(&db, near);
-    assert_eq!(db.read_edges(near, a, &mut bytes)?, 2);
-    assert_eq!(&bytes[8..10], &1u16.to_ne_bytes());
-    assert!(bytes[10..size].iter().all(|&b| b == 0));
-    assert_eq!(&bytes[(size + 8)..(size + 10)], &2u16.to_ne_bytes());
-    assert_eq!(db.sources_in(near, c)?, &[a]);
-
-    let component = db.storage().relation_component(likes).unwrap();
-    assert_eq!(
-        db.schema().component_name(component),
-        Some("test::relations::Rt")
-    );
-
-    db.delete(b)?;
-    assert_eq!(db.read_edges(likes, a, &mut bytes)?, 0);
-    assert_eq!(db.read_edges(near, a, &mut bytes)?, 1);
-    assert!(db.unrelate_in(near, a, c)?);
-    assert_eq!(db.read_edges(near, a, &mut bytes)?, 0);
-    assert!(bytes.is_empty());
-
-    let unit = db.schema_mut().shape_of::<()>();
-    assert!(
-        db.declare_relation(
-            "test::relations::Pos",
-            &[],
-            RelationDesc {
-                targets: Arity::Many,
-                sources: Arity::Many,
-                cycles: Cycles::Allowed,
-                on_target_delete: OnDelete::Remove,
-            },
-            unit,
-            None,
-        )
-        .is_err()
-    );
-
-    Ok(())
-}
-
-#[test]
-fn static_relations_read_edges_by_shape() -> Result<(), Box<dyn Error>> {
-    let mut db = Database::new();
-    let [a, b] = ids::<2>(db.storage_mut());
-    db.relate_with::<Supplies>(a, b, 2.5)?;
-
-    let rel = Supplies::RELATION.id();
-    let mut bytes = Vec::new();
-    assert_eq!(db.read_edges(rel, a, &mut bytes)?, 1);
-    assert_eq!(&bytes[..4], &b.index.to_ne_bytes());
-    assert_eq!(&bytes[4..8], &b.version.get().to_ne_bytes());
-    assert_eq!(&bytes[8..12], &2.5f32.to_ne_bytes());
-    assert!(bytes[12..].iter().all(|&b| b == 0));
-
-    Ok(())
-}
-
-#[test]
 fn commands_relate_and_unrelate() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let [a, b] = ids::<2>(&mut ecs);
     let mut buf = CommandBuffer::new();
 
@@ -426,7 +293,7 @@ fn commands_relate_and_unrelate() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn relations_in_queries() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let [a, b, c] = ids::<3>(&mut ecs);
     ecs.relate::<ReportsTo>(a, c)?;
     ecs.relate::<ReportsTo>(b, c)?;

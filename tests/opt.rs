@@ -1,7 +1,7 @@
 use std::{error::Error, num::NonZeroU32};
 
 use xecs::{
-    Component, Id, Native, Opt, Storage, insert, schema,
+    Component, Database, Id, Native, Opt, insert, schema,
     shape::{Kind, Tag},
 };
 
@@ -53,14 +53,14 @@ fn opt_components_use_its_shape() {
 
 #[test]
 fn opt_components_store_options() -> Result<(), Box<dyn Error>> {
-    let mut storage = Storage::new();
-    let a = insert!(storage, {Target: Some(id(4)).into(), Charge: Opt::Some(0.5)})?;
-    let b = insert!(storage, {Target: None.into(), Charge: Opt::None})?;
+    let mut db = Database::new();
+    let a = insert!(db, {Target: Some(id(4)).into(), Charge: Opt::Some(0.5)})?;
+    let b = insert!(db, {Target: None.into(), Charge: Opt::None})?;
 
-    assert_eq!(storage.get::<&Target>(a)?.get(), Some(id(4)));
-    assert_eq!(*storage.get::<&Charge>(a)?, Opt::Some(0.5));
-    assert_eq!(storage.get::<&Target>(b)?.get(), None);
-    assert_eq!(*storage.get::<&Charge>(b)?, Opt::None);
+    assert_eq!(db.get::<&Target>(a)?.get(), Some(id(4)));
+    assert_eq!(*db.get::<&Charge>(a)?, Opt::Some(0.5));
+    assert_eq!(db.get::<&Target>(b)?.get(), None);
+    assert_eq!(*db.get::<&Charge>(b)?, Opt::None);
 
     Ok(())
 }

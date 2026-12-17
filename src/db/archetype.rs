@@ -4,17 +4,17 @@ use ahash::RandomState;
 use hashbrown::HashTable;
 
 use crate::{
+    db::{
+        component::{ComponentId, ComponentRecord},
+        set::{RowSource, SetId, Sets},
+        signature::Signature,
+    },
     id::{
         Id,
         allocator::{IdAllocator, IdRecord},
     },
     macros::declare_id,
     memory::{Column, RowLayout, TableData},
-    storage::{
-        component::{ComponentId, ComponentRecord},
-        set::{RowSource, SetId, Sets},
-        signature::Signature,
-    },
     utils::IdVec,
 };
 
@@ -75,7 +75,7 @@ impl Archetype {
     }
 }
 
-/// The archetypes of one storage. Archetypes are never removed.
+/// The archetypes of one db. Archetypes are never removed.
 pub(crate) struct Archetypes {
     list: IdVec<ArchetypeId, Archetype>,
     /// Every archetype, found by its signature. Each entry is hashed from its
@@ -296,7 +296,7 @@ pub(crate) struct RemoveTransition {
     pub(crate) moves: Box<[[u32; 2]]>,
 }
 
-/// Every transition of one storage, built on first use.
+/// Every transition of one db, built on first use.
 pub(crate) struct Transitions {
     /// Insert transitions, found by source archetype and set.
     inserts: HashTable<InsertTransition>,

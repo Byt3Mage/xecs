@@ -1,13 +1,13 @@
 use crate::{
+    db::Database,
     id::Id,
     query::{
-        GetError, Query, StorageMismatch,
+        DatabaseMismatch, GetError, Query,
         access::{self, Term},
         data::{QueryData, ReadOnlyData, Row, RowAccess},
         filter::QueryFilter,
         table::TableQuery,
     },
-    storage::Storage,
 };
 
 /// A query that can be part of a combination: a `Query` or a `TableQuery`,
@@ -24,12 +24,12 @@ pub trait QueryParam {
 
     /// Checks every archetype created since the last update.
     #[doc(hidden)]
-    fn update(&mut self, storage: &Storage) -> Result<(), StorageMismatch>;
+    fn update(&mut self, db: &Database) -> Result<(), DatabaseMismatch>;
 
-    /// The query lent for one run against `storage`, which it was updated
+    /// The query lent for one run against `db`, which it was updated
     /// against.
     #[doc(hidden)]
-    fn handle<'w>(&'w mut self, storage: &'w Storage) -> Self::Handle<'w>;
+    fn handle<'w>(&'w mut self, db: &'w Database) -> Self::Handle<'w>;
 }
 
 impl<D: QueryData, F: QueryFilter> QueryParam for Query<D, F> {
@@ -45,16 +45,13 @@ impl<D: QueryData, F: QueryFilter> QueryParam for Query<D, F> {
     };
 
     #[inline(always)]
-    fn update(&mut self, storage: &Storage) -> Result<(), StorageMismatch> {
-        Query::update(self, storage)
+    fn update(&mut self, db: &Database) -> Result<(), DatabaseMismatch> {
+        Query::update(self, db)
     }
 
     #[inline(always)]
-    fn handle<'w>(&'w mut self, storage: &'w Storage) -> QueryHandle<'w, D, F> {
-        QueryHandle {
-            query: self,
-            storage,
-        }
+    fn handle<'w>(&'w mut self, db: &'w Database) -> QueryHandle<'w, D, F> {
+        QueryHandle { query: self, db }
     }
 }
 
@@ -67,16 +64,13 @@ impl<D: QueryData, F: QueryFilter> QueryParam for &mut Query<D, F> {
     const TERM: Term = <Query<D, F> as QueryParam>::TERM;
 
     #[inline(always)]
-    fn update(&mut self, storage: &Storage) -> Result<(), StorageMismatch> {
-        Query::update(self, storage)
+    fn update(&mut self, db: &Database) -> Result<(), DatabaseMismatch> {
+        Query::update(self, db)
     }
 
     #[inline(always)]
-    fn handle<'w>(&'w mut self, storage: &'w Storage) -> QueryHandle<'w, D, F> {
-        QueryHandle {
-            query: self,
-            storage,
-        }
+    fn handle<'w>(&'w mut self, db: &'w Database) -> QueryHandle<'w, D, F> {
+        QueryHandle { query: self, db }
     }
 }
 
@@ -93,16 +87,13 @@ impl<A: RowAccess, D: QueryData, F: QueryFilter> QueryParam for TableQuery<A, D,
     };
 
     #[inline(always)]
-    fn update(&mut self, storage: &Storage) -> Result<(), StorageMismatch> {
-        TableQuery::update(self, storage)
+    fn update(&mut self, db: &Database) -> Result<(), DatabaseMismatch> {
+        TableQuery::update(self, db)
     }
 
     #[inline(always)]
-    fn handle<'w>(&'w mut self, storage: &'w Storage) -> TableQueryHandle<'w, A, D, F> {
-        TableQueryHandle {
-            query: self,
-            storage,
-        }
+    fn handle<'w>(&'w mut self, db: &'w Database) -> TableQueryHandle<'w, A, D, F> {
+        TableQueryHandle { query: self, db }
     }
 }
 
@@ -115,16 +106,13 @@ impl<A: RowAccess, D: QueryData, F: QueryFilter> QueryParam for &mut TableQuery<
     const TERM: Term = <TableQuery<A, D, F> as QueryParam>::TERM;
 
     #[inline(always)]
-    fn update(&mut self, storage: &Storage) -> Result<(), StorageMismatch> {
-        TableQuery::update(self, storage)
+    fn update(&mut self, db: &Database) -> Result<(), DatabaseMismatch> {
+        TableQuery::update(self, db)
     }
 
     #[inline(always)]
-    fn handle<'w>(&'w mut self, storage: &'w Storage) -> TableQueryHandle<'w, A, D, F> {
-        TableQueryHandle {
-            query: self,
-            storage,
-        }
+    fn handle<'w>(&'w mut self, db: &'w Database) -> TableQueryHandle<'w, A, D, F> {
+        TableQueryHandle { query: self, db }
     }
 }
 
@@ -142,14 +130,14 @@ pub unsafe trait QuerySet {
     #[doc(hidden)]
     const TERMS: &'static [Term];
 
-    /// One handle per query, each living while `self` and `storage` are
+    /// One handle per query, each living while `self` and `db` are
     /// borrowed. Every query first checks the archetypes created since its
     /// last update.
     #[doc(hidden)]
     fn handles<'w>(
         &'w mut self,
-        storage: &'w mut Storage,
-    ) -> Result<Self::Handles<'w>, StorageMismatch>;
+        db: &'w mut Database,
+    ) -> Result<Self::Handles<'w>, DatabaseMismatch>;
 }
 
 macro_rules! impl_query_set {
@@ -161,13 +149,13 @@ macro_rules! impl_query_set {
             const TERMS: &'static [Term] = &[$($Q::TERM),+];
 
             #[inline]
-            fn handles<'w>(&'w mut self, storage: &'w mut Storage) -> Result<Self::Handles<'w>, StorageMismatch> {
+            fn handles<'w>(&'w mut self, db: &'w mut Database) -> Result<Self::Handles<'w>, DatabaseMismatch> {
                 const { access::check_combined(Self::TERMS) };
-                let storage: &'w Storage = storage;
+                let db: &'w Database = db;
                 #[allow(non_snake_case)]
                 let ($($Q,)+) = self;
-                $($Q.update(storage)?;)+
-                Ok(($($Q.handle(storage),)+))
+                $($Q.update(db)?;)+
+                Ok(($($Q.handle(db),)+))
             }
         }
     };
@@ -202,31 +190,28 @@ pub fn release<T: QuerySet>(queries: Combined<T>) -> T {
 }
 
 impl<T: QuerySet> Combined<T> {
-    /// One handle per query, each living while `self` and `storage` are
+    /// One handle per query, each living while `self` and `db` are
     /// borrowed. Every query first checks the archetypes created since its
     /// last update.
-    pub fn run<'w>(
-        &'w mut self,
-        storage: &'w mut (impl AsMut<Storage> + ?Sized),
-    ) -> Result<T::Handles<'w>, StorageMismatch> {
-        self.0.handles(storage.as_mut())
+    pub fn run<'w>(&'w mut self, db: &'w mut Database) -> Result<T::Handles<'w>, DatabaseMismatch> {
+        self.0.handles(db)
     }
 }
 
 /// One query of a combination, lent for one run.
 pub struct QueryHandle<'w, D: QueryData, F: QueryFilter> {
     query: &'w Query<D, F>,
-    storage: &'w Storage,
+    db: &'w Database,
 }
 
 impl<'w, D: QueryData, F: QueryFilter> QueryHandle<'w, D, F> {
     /// Calls `f` with the item of every matched row. Each item lives for
     /// one call.
     pub fn each(&mut self, f: impl for<'r> FnMut(D::Value<'r>)) {
-        // SAFETY: the query and the storage outlive `'w`, the query was
+        // SAFETY: the query and the db outlive `'w`, the query was
         // updated, the run holds its access, and `self` is borrowed uniquely
         // while each item lives.
-        unsafe { self.query.run(self.storage, f) };
+        unsafe { self.query.run(self.db, f) };
     }
 
     /// Calls `f` with the item of every matched row.
@@ -235,7 +220,7 @@ impl<'w, D: QueryData, F: QueryFilter> QueryHandle<'w, D, F> {
         D: ReadOnlyData,
     {
         // SAFETY: as in `each`, and `D` only reads.
-        unsafe { self.query.run(self.storage, f) };
+        unsafe { self.query.run(self.db, f) };
     }
 
     /// The item of `id`.
@@ -244,31 +229,31 @@ impl<'w, D: QueryData, F: QueryFilter> QueryHandle<'w, D, F> {
         D: ReadOnlyData,
     {
         // SAFETY: as in `read`.
-        unsafe { self.query.get_row(self.storage, id) }
+        unsafe { self.query.get_row(self.db, id) }
     }
 
     /// The item of `id`, living while `self` is borrowed.
     pub fn get_mut(&mut self, id: Id) -> Result<D::Value<'_>, GetError> {
         // SAFETY: as in `each`, with `self` borrowed uniquely while the item
         // lives.
-        unsafe { self.query.get_row(self.storage, id) }
+        unsafe { self.query.get_row(self.db, id) }
     }
 }
 
 /// One table query of a combination, lent for one run.
 pub struct TableQueryHandle<'w, A: RowAccess, D: QueryData, F: QueryFilter> {
     query: &'w mut TableQuery<A, D, F>,
-    storage: &'w Storage,
+    db: &'w Database,
 }
 
 impl<'w, A: RowAccess, D: QueryData, F: QueryFilter> TableQueryHandle<'w, A, D, F> {
     /// Calls `f` with the row and item of every row whose id matches. Each
     /// item lives for one call.
     pub fn each(&mut self, f: impl for<'r> FnMut((A::Value<'r>, D::Value<'r>))) {
-        // SAFETY: the query and the storage outlive `'w`, the query was
+        // SAFETY: the query and the db outlive `'w`, the query was
         // updated, the run holds its access, and `self` is borrowed uniquely
         // while each item lives.
-        unsafe { self.query.run(self.storage, f) };
+        unsafe { self.query.run(self.db, f) };
     }
 
     /// Calls `f` with the row and item of every row whose id matches.
@@ -278,7 +263,7 @@ impl<'w, A: RowAccess, D: QueryData, F: QueryFilter> TableQueryHandle<'w, A, D, 
         D: ReadOnlyData,
     {
         // SAFETY: as in `each`, and the query only reads.
-        unsafe { self.query.run(self.storage, f) };
+        unsafe { self.query.run(self.db, f) };
     }
 
     /// The row and item of `id`.
@@ -288,13 +273,13 @@ impl<'w, A: RowAccess, D: QueryData, F: QueryFilter> TableQueryHandle<'w, A, D, 
         D: ReadOnlyData,
     {
         // SAFETY: as in `read`.
-        unsafe { self.query.get_row(self.storage, id) }
+        unsafe { self.query.get_row(self.db, id) }
     }
 
     /// The row and item of `id`, living while `self` is borrowed.
     pub fn get_mut(&mut self, id: Id) -> Result<(A::Value<'_>, D::Value<'_>), GetError> {
         // SAFETY: as in `each`, with `self` borrowed uniquely while the item
         // lives.
-        unsafe { self.query.get_row(self.storage, id) }
+        unsafe { self.query.get_row(self.db, id) }
     }
 }

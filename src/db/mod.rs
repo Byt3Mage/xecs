@@ -30,14 +30,14 @@ pub use relation::{
     Relation, RelationDef, RelationDesc, RelationId, RelationKey,
 };
 pub use row_store::RowStore;
-pub use set::{ComponentTuple, SET_KEYS, SetDef, SetError, SetId, SetKey, Tag, ValuesOf};
-pub(crate) use set::{RawValues, RowSource, Sets, Typed, assert_writable, check_list};
+pub use set::{ComponentTuple, SET_KEYS, SetDef, SetId, SetKey, Tag, ValuesOf};
+pub(crate) use set::{RowSource, Sets, Typed, assert_writable};
 pub use signature::Signature;
+pub(crate) use table::TableRows;
 pub use table::{
-    ColMut, ColRef, FieldDef, RowIndex, RowStorage, TABLE_KEYS, TableDef, TableDefError, TableId,
-    TableKey, TableRow, TableTicks,
+    ColMut, ColRef, FieldDef, RowIndex, RowStorage, TABLE_KEYS, TableDef, TableId, TableKey,
+    TableRow, TableTicks,
 };
-pub(crate) use table::{TableRecord, TableRows};
 pub use tick::Tick;
 
 use crate::{
@@ -48,49 +48,9 @@ use crate::{
     query::{
         self, GetError, Query, access, data::QueryData, data::ReadOnlyData, filter::QueryFilter,
     },
+    schema::Catalog,
     utils::{IdVec, KeySlot},
 };
-
-/// A definition could not be registered. Nothing was registered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum RegisterError {
-    #[error("too many components")]
-    TooManyComponents,
-    #[error("too many sets")]
-    TooManySets,
-    #[error("too many relations")]
-    TooManyRelations,
-    #[error("too many tables")]
-    TooManyTables,
-    #[error("an edge of the relation overflows its size")]
-    EdgeTooLarge,
-    #[error(transparent)]
-    Set(#[from] SetError),
-    #[error(transparent)]
-    Table(#[from] TableDefError),
-}
-
-/// A write of a set by id failed. Nothing was written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum RowError {
-    #[error(transparent)]
-    NotAlive(#[from] NotAlive),
-    #[error(transparent)]
-    IdsExhausted(#[from] IdsExhausted),
-    #[error("{0} is not a set of this storage")]
-    UnknownSet(SetId),
-    #[error("{0} holds a relation's edge column; only relating writes it")]
-    Managed(SetId),
-}
-
-/// An operation on a table by id failed. Nothing was changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum TableError {
-    #[error(transparent)]
-    NotAlive(#[from] NotAlive),
-    #[error("{0} is not a table of this storage")]
-    Unknown(TableId),
-}
 
 /// Buffers kept between operations so they don't allocate.
 #[derive(Default)]
@@ -106,8 +66,8 @@ struct Scratch {
 }
 
 /// Records, their components, and the relations and tables holding them.
-pub struct Storage {
-    /// Distinguishes this storage from every other in the process.
+pub struct Database {
+    /// Distinguishes this db from every other in the process.
     id: u32,
     pub(crate) ids: IdAllocator,
     pub(crate) sets: Sets,
@@ -115,28 +75,14 @@ pub struct Storage {
     pub(crate) archetypes: Archetypes,
     pub(crate) transitions: Transitions,
     pub(crate) relations: IdVec<RelationId, RelationRecord>,
-    pub(crate) tables: IdVec<TableId, TableRecord>,
+    pub(crate) tables: IdVec<TableId, TableRows>,
     pub(crate) tick: u64,
     scratch: Scratch,
 }
 
-impl Default for Storage {
+impl Default for Database {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl AsRef<Storage> for Storage {
-    #[inline(always)]
-    fn as_ref(&self) -> &Storage {
-        self
-    }
-}
-
-impl AsMut<Storage> for Storage {
-    #[inline(always)]
-    fn as_mut(&mut self) -> &mut Storage {
-        self
     }
 }
 
@@ -168,67 +114,46 @@ pub(crate) fn assign_static_ids() {
     });
 }
 
-impl Storage {
-    /// An empty storage holding every static definition.
+impl Database {
+    /// An empty db holding every static definition.
     pub fn new() -> Self {
         static NEXT_ID: AtomicU32 = AtomicU32::new(0);
-        assign_static_ids();
+        Catalog::get();
 
-        let mut storage = Self {
+        let components: IdVec<ComponentId, ComponentRecord> = COMPONENT_KEYS
+            .iter()
+            .map(|key| ComponentRecord {
+                def: key.def(),
+                single: SetId::single(key),
+            })
+            .collect();
+        let sets = Sets::new(&components);
+        let relations = RELATION_KEYS
+            .iter()
+            .map(|key| RelationRecord::new(key.def(), key.component().id()))
+            .collect();
+        let tables = TABLE_KEYS
+            .iter()
+            .map(|key| TableRows::new(key.def()))
+            .collect();
+
+        Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             ids: IdAllocator::new(),
-            components: IdVec::default(),
-            sets: Sets::new(),
+            sets,
+            components,
             archetypes: Archetypes::new(),
             transitions: Transitions::new(),
-            relations: IdVec::default(),
-            tables: IdVec::default(),
+            relations,
+            tables,
             tick: 0,
             scratch: Scratch::default(),
-        };
-
-        for key in COMPONENT_KEYS {
-            let id = storage
-                .register_component(key.def())
-                .expect("static ids are below u32::MAX");
-            assert!(
-                (id == key.id()) && (storage.components[id].single == SetId::single(key)),
-                "static components are registered first, in slice order"
-            );
         }
-
-        for key in SET_KEYS {
-            let list: Vec<ComponentId> = key.keys().iter().map(|k| k.id()).collect();
-            let id = storage.sets.push(&list, |c| storage.components[c].def);
-            assert!(
-                id == Some(key.id()),
-                "static sets follow single-component sets"
-            );
-        }
-
-        for key in RELATION_KEYS {
-            let record = RelationRecord::new(key.def(), key.component().id());
-            let id = storage.relations.push(record);
-            assert!(
-                id == Some(key.id()),
-                "static relations are registered in slice order"
-            );
-        }
-
-        for key in TABLE_KEYS {
-            let id = storage.tables.push(TableRecord::new(key.def()));
-            assert!(
-                id == Some(key.id()),
-                "static tables are registered in slice order"
-            );
-        }
-
-        storage
     }
 
-    /// Distinguishes this storage from every other in the process.
+    /// Distinguishes this db from every other in the process.
     #[inline(always)]
-    pub fn storage_id(&self) -> u32 {
+    pub fn db_id(&self) -> u32 {
         self.id
     }
 
@@ -248,101 +173,18 @@ impl Storage {
         Tick(self.tick)
     }
 
-    /// Registers a component defined by `def`.
-    pub fn register_component(&mut self, def: ComponentDef) -> Result<ComponentId, RegisterError> {
-        let id = self
-            .components
-            .next_id()
-            .ok_or(RegisterError::TooManyComponents)?;
-        let single = self
-            .sets
-            .push(&[id], |_| def)
-            .ok_or(RegisterError::TooManySets)?;
-        self.components.push(ComponentRecord { def, single });
-        Ok(id)
-    }
-
-    /// The set whose components, in field order, are `list`, registered on
-    /// first use.
-    pub fn register_set(&mut self, list: &[ComponentId]) -> Result<SetId, RegisterError> {
-        check_list(list, &self.components)?;
-        if let Some(id) = self.sets.find(list) {
-            return Ok(id);
-        }
-        let components = &self.components;
-        self.sets
-            .push(list, |c| components[c].def)
-            .ok_or(RegisterError::TooManySets)
-    }
-
-    /// Registers a relation defined by `def`, with its component on each
-    /// source with edges.
-    pub fn register_relation(&mut self, def: RelationDef) -> Result<RelationId, RegisterError> {
-        if !def.is_valid() {
-            return Err(RegisterError::EdgeTooLarge);
-        }
-        self.relations
-            .next_id()
-            .ok_or(RegisterError::TooManyRelations)?;
-        let component = self.register_component(def.component())?;
-        Ok(self
-            .relations
-            .push(RelationRecord::new(def, component))
-            .expect("the id was available"))
-    }
-
-    /// Registers a table defined by `def`.
-    pub fn register_table(&mut self, def: TableDef<'_>) -> Result<TableId, RegisterError> {
-        def.check()?;
-        self.tables
-            .push(TableRecord::new(def))
-            .ok_or(RegisterError::TooManyTables)
-    }
-
-    /// The definition of the component `c`, if it is one of this storage's.
-    #[inline]
-    pub fn component_def(&self, c: ComponentId) -> Option<ComponentDef> {
-        self.components.get(c).map(|r| r.def)
-    }
-
-    /// The components of the set `set`, in field order, if it is one of
-    /// this storage's.
-    #[inline]
-    pub fn set_components(&self, set: SetId) -> Option<&[ComponentId]> {
-        self.sets.get(set).map(|r| &*r.list)
-    }
-
-    /// The definition of the relation `rel`, if it is one of this storage's.
-    #[inline]
-    pub fn relation_def(&self, rel: RelationId) -> Option<RelationDef> {
-        self.relations.get(rel).map(|r| r.def)
-    }
-
-    /// The component of the relation `rel` on each source with edges, if
-    /// `rel` is one of this storage's.
-    #[inline]
-    pub fn relation_component(&self, rel: RelationId) -> Option<ComponentId> {
-        self.relations.get(rel).map(|r| r.component)
-    }
-
-    /// The definition of the table `table`, if it is one of this storage's.
-    #[inline]
-    pub fn table_def(&self, table: TableId) -> Option<TableDef<'_>> {
-        self.tables.get(table).map(TableRecord::def)
-    }
-
     /// Makes every id reserved by a command buffer live, with no components.
     #[inline(always)]
     pub(crate) fn settle(&mut self) {
         #[cold]
         #[inline(never)]
-        fn settle_reserved(storage: &mut Storage) {
-            let Storage {
+        fn settle_reserved(db: &mut Database) {
+            let Database {
                 ids,
                 archetypes,
                 tick,
                 ..
-            } = storage;
+            } = db;
             ids.settle(|id| archetypes.push_root(id, *tick));
         }
 
@@ -355,7 +197,7 @@ impl Storage {
     /// the row lacks.
     ///
     /// # Safety
-    /// - `r` is live, and `set` is a set of this storage.
+    /// - `r` is live, and `set` is a set of this db.
     /// - `values` writes the components of `set` with a column, in field
     ///   order.
     #[inline(always)]
@@ -377,7 +219,7 @@ impl Storage {
     /// Removes the components of `set` from the row at `r`, ignoring any it
     /// lacks.
     ///
-    /// `r` is live, and `set` is a set of this storage.
+    /// `r` is live, and `set` is a set of this db.
     #[inline(always)]
     pub(crate) fn remove_at(&mut self, r: IdRecord, set: SetId) {
         let Self {
@@ -397,7 +239,7 @@ impl Storage {
     /// Creates one id holding `values` as `set`.
     ///
     /// # Safety
-    /// `set` is a set of this storage, and `values` writes its components
+    /// `set` is a set of this db, and `values` writes its components
     /// with a column, in field order.
     #[inline]
     pub(crate) unsafe fn create(
@@ -439,7 +281,7 @@ impl Storage {
     /// created unless every id can be allocated.
     ///
     /// # Safety
-    /// `set` is a set of this storage, and every value `f` returns writes
+    /// `set` is a set of this db, and every value `f` returns writes
     /// its components with a column, in field order.
     #[inline]
     unsafe fn create_many<V: RowSource>(
@@ -494,7 +336,7 @@ impl Storage {
         let mut ids = [Id::new(0, NonZeroU32::MIN); N];
         self.ids.take(&mut ids)?;
         Ok(Reserved {
-            storage: self,
+            db: self,
             ids,
             placed: [false; N],
         })
@@ -503,7 +345,7 @@ impl Storage {
     /// Creates the row of the taken `id`, holding `values` as `set`.
     ///
     /// # Safety
-    /// `set` is a set of this storage, and `values` writes its components
+    /// `set` is a set of this db, and `values` writes its components
     /// with a column, in field order.
     #[inline]
     unsafe fn place(&mut self, id: Id, set: SetId, values: impl RowSource) {
@@ -645,142 +487,9 @@ impl Storage {
         Ok(())
     }
 
-    /// The set `set`, if it is one of this storage's and holds no relation's
-    /// edge column.
-    #[inline]
-    fn writable_set(&self, set: SetId) -> Result<(), RowError> {
-        match self.sets.get(set) {
-            None => Err(RowError::UnknownSet(set)),
-            Some(record) if record.managed => Err(RowError::Managed(set)),
-            Some(_) => Ok(()),
-        }
-    }
-
-    /// Creates an [Id] holding `values` as `set`.
-    ///
-    /// # Safety
-    /// `values` holds one pointer per component of `set` with a column, in
-    /// field order, each to a valid value of its component.
-    pub unsafe fn insert_raw(
-        &mut self,
-        set: SetId,
-        values: &[NonNull<u8>],
-    ) -> Result<Id, RowError> {
-        self.writable_set(set)?;
-        // SAFETY: `set` is a set of this storage, and `values` is as the
-        // caller states.
-        Ok(unsafe { self.create(set, RawValues(values)) }?)
-    }
-
-    /// Creates one id per slot of `ids`, storing it there, holding the
-    /// values of `columns` as `set`. Nothing is created unless every id can
-    /// be allocated.
-    ///
-    /// # Safety
-    /// `columns` holds one pointer per component of `set` with a column, in
-    /// field order, each to `ids.len()` consecutive valid values of its
-    /// component.
-    pub unsafe fn insert_many_raw(
-        &mut self,
-        set: SetId,
-        ids: &mut [Id],
-        columns: &[NonNull<u8>],
-    ) -> Result<(), RowError> {
-        self.writable_set(set)?;
-        // SAFETY: `set` is a writable set of this storage, and `columns` is
-        // as the caller states.
-        unsafe { self.append(set, ids, columns) }?;
-        Ok(())
-    }
-
-    /// Creates one id per slot of `ids`, storing it there, holding the
-    /// values of `columns` as `set`. The rows are appended to one archetype
-    /// in slot order; returns where the first lies. Nothing is created
-    /// unless every id can be allocated.
-    ///
-    /// # Safety
-    /// `set` is a set of this storage holding no relation's edge column, and
-    /// `columns` holds one pointer per component of `set` with a column, in
-    /// field order, each to `ids.len()` consecutive valid values of its
-    /// component.
-    pub(crate) unsafe fn append(
-        &mut self,
-        set: SetId,
-        ids: &mut [Id],
-        columns: &[NonNull<u8>],
-    ) -> Result<IdRecord, IdsExhausted> {
-        self.settle();
-        let n = u32::try_from(ids.len()).map_err(|_| IdsExhausted)?;
-        self.ids.ensure_available(n)?;
-
-        let Self {
-            ids: alloc,
-            components,
-            sets,
-            archetypes,
-            transitions,
-            tick,
-            ..
-        } = self;
-        let t = transitions.root(set, archetypes, sets, components);
-        let dst = &mut archetypes[t.dst];
-        dst.data.reserve(ids.len());
-        let first = dst.num_rows();
-
-        for slot in ids.iter_mut() {
-            *slot = alloc.new_id(|id| IdRecord {
-                archetype: t.dst,
-                // SAFETY: `ids.len()` rows are reserved, one used per slot,
-                // and every column is written below before any read.
-                row: unsafe { dst.data.push_row(id, *tick) },
-            })?;
-        }
-
-        for (&col, &src) in t.writes.iter().zip(columns) {
-            let column = dst.column(col);
-            // SAFETY: `src` holds `ids.len()` values of the column's
-            // component, and rows `first..` are within capacity.
-            unsafe {
-                src.copy_to_nonoverlapping(column.row(first), column.layout.size() * ids.len())
-            };
-        }
-        dst.data.stamp(&t.writes, *tick);
-        Ok(IdRecord {
-            archetype: t.dst,
-            row: first,
-        })
-    }
-
-    /// Writes `values` to `id` as `set`, adding the components `id` lacks.
-    ///
-    /// # Safety
-    /// `values` holds one pointer per component of `set` with a column, in
-    /// field order, each to a valid value of its component.
-    pub unsafe fn write_raw(
-        &mut self,
-        id: Id,
-        set: SetId,
-        values: &[NonNull<u8>],
-    ) -> Result<(), RowError> {
-        self.writable_set(set)?;
-        let r = self.ids.row(id)?;
-        // SAFETY: `r` is live, `set` is a set of this storage, and `values`
-        // is as the caller states.
-        unsafe { self.write_at(r, set, RawValues(values)) };
-        Ok(())
-    }
-
-    /// Removes `id`'s components of `set`, ignoring any it lacks.
-    pub fn remove_in(&mut self, id: Id, set: SetId) -> Result<(), RowError> {
-        self.writable_set(set)?;
-        let r = self.ids.row(id)?;
-        self.remove_at(r, set);
-        Ok(())
-    }
-
     /// The value of `id`'s component `c`, if it has one with a column.
     #[inline]
-    pub fn component_ptr(&self, c: ComponentId, id: Id) -> Option<NonNull<u8>> {
+    pub(crate) fn component_ptr(&self, c: ComponentId, id: Id) -> Option<NonNull<u8>> {
         let r = self.ids.row(id).ok()?;
         let archetype = &self.archetypes[r.archetype];
         let col = archetype.column_index(c)?;
@@ -791,14 +500,8 @@ impl Storage {
     /// Whether `id` holds the component `C`.
     #[inline(always)]
     pub fn has<C: Component>(&self, id: Id) -> Result<bool, NotAlive> {
-        self.has_component(C::KEY.id(), id)
-    }
-
-    /// Whether `id` holds the component `c`.
-    #[inline]
-    pub fn has_component(&self, c: ComponentId, id: Id) -> Result<bool, NotAlive> {
         let r = self.ids.row(id)?;
-        Ok(self.archetypes[r.archetype].has_component(c))
+        Ok(self.archetypes[r.archetype].has_component(C::KEY.id()))
     }
 
     /// Relates `src` to `tgt` in `R`, with the default payload. With one
@@ -835,54 +538,6 @@ impl Storage {
         Ok(self.unrelate_def(R::RELATION.id(), def, src, tgt))
     }
 
-    /// The definition of `rel`, if it is one of this storage's.
-    #[inline]
-    fn known_relation(&self, rel: RelationId) -> Result<RelationDef, RelateError> {
-        self.relation_def(rel).ok_or(RelateError::Unknown(rel))
-    }
-
-    /// Relates `src` to `tgt` in `rel`, with the payload at `payload`, as
-    /// `relate` does.
-    ///
-    /// # Safety
-    /// `payload` points to one valid value of `rel`'s payload.
-    pub unsafe fn relate_raw(
-        &mut self,
-        rel: RelationId,
-        src: Id,
-        tgt: Id,
-        payload: *const u8,
-    ) -> Result<(), RelateError> {
-        let def = self.known_relation(rel)?;
-        // SAFETY: `def` is `rel`'s definition, and `payload` is as the caller
-        // states.
-        unsafe { self.relate_def(rel, def, src, tgt, payload) }
-    }
-
-    /// Removes the edge from `src` to `tgt` in `rel`. Returns whether there
-    /// was one.
-    pub fn unrelate_in(&mut self, rel: RelationId, src: Id, tgt: Id) -> Result<bool, RelateError> {
-        let def = self.known_relation(rel)?;
-        self.ids.row(src)?;
-        Ok(self.unrelate_def(rel, def, src, tgt))
-    }
-
-    /// `id`'s edges in `rel`, in the order they were added: the first, and
-    /// how many, each laid out as `rel`'s edge shape lays it out. Dangling
-    /// when there are none. The edges stay put until this storage next
-    /// changes.
-    pub fn edges_in(&self, rel: RelationId, id: Id) -> Result<(NonNull<u8>, usize), RelateError> {
-        let def = self.known_relation(rel)?;
-        Ok(self.edges_def(rel, def, id))
-    }
-
-    /// The sources of `id`'s incoming edges in `rel`, in the order they were
-    /// added.
-    pub fn sources_in(&self, rel: RelationId, id: Id) -> Result<&[Id], RelateError> {
-        self.known_relation(rel)?;
-        Ok(self.sources(rel, id))
-    }
-
     /// Puts `row` into `id`'s row of its table, replacing any row `id` has
     /// there.
     #[inline]
@@ -890,11 +545,7 @@ impl Storage {
         self.ids.mark(id, EntryFlags::IN_TABLES)?;
         let def = const { T::KEY.def() };
         // SAFETY: `def` is `T`'s table's definition, which lays out a `T`.
-        unsafe {
-            self.tables[T::KEY.id()]
-                .rows
-                .put(def, id, (&raw const row).cast(), self.tick)
-        };
+        unsafe { self.tables[T::KEY.id()].put(def, id, (&raw const row).cast(), self.tick) };
         Ok(())
     }
 
@@ -907,7 +558,6 @@ impl Storage {
         // of `T`, so a found row initializes every field of `row`.
         unsafe {
             self.tables[T::KEY.id()]
-                .rows
                 .read(def, id, row.as_mut_ptr().cast())
                 .then(|| row.assume_init())
         }
@@ -916,27 +566,20 @@ impl Storage {
     /// Removes `id`'s row of table `T`. Returns whether `T` held one.
     #[inline]
     pub fn evict<T: TableRow>(&mut self, id: Id) -> bool {
-        self.tables[T::KEY.id()].rows.evict(id, self.tick)
+        self.tables[T::KEY.id()].evict(id, self.tick)
     }
 
     /// Table `T`.
     #[inline]
     pub fn table<T: TableRow>(&self) -> T::Ref<'_> {
         // SAFETY: these are `T`'s rows.
-        unsafe { self.tables[T::KEY.id()].rows.view::<T>() }
+        unsafe { self.tables[T::KEY.id()].view::<T>() }
     }
 
     /// The ticks of table `T`.
     #[inline]
     pub fn table_ticks<T: TableRow>(&self) -> TableTicks<'_> {
-        TableTicks(self.tables[T::KEY.id()].rows.data())
-    }
-
-    /// The ticks of `table`.
-    #[inline]
-    pub fn table_ticks_in(&self, table: TableId) -> Result<TableTicks<'_>, TableError> {
-        let record = self.tables.get(table).ok_or(TableError::Unknown(table))?;
-        Ok(TableTicks(record.rows.data()))
+        TableTicks(self.tables[T::KEY.id()].data())
     }
 
     /// The tick of the last edge added to or removed from relation `R`, or
@@ -946,86 +589,14 @@ impl Storage {
         Tick(self.relations[R::RELATION.id()].written())
     }
 
-    /// The tick of the last edge added to or removed from `rel`, or payload
-    /// written.
-    #[inline]
-    pub fn relation_written_in(&self, rel: RelationId) -> Result<Tick, RelateError> {
-        self.known_relation(rel)?;
-        Ok(Tick(self.relations[rel].written()))
-    }
-
     /// Table `T`, with writable columns.
     #[inline]
     pub fn table_mut<T: TableRow>(&mut self) -> T::Mut<'_> {
-        let rows = &self.tables[T::KEY.id()].rows;
+        let rows = &self.tables[T::KEY.id()];
         rows.data().stamp_all(self.tick);
         // SAFETY: these are `T`'s rows, and `self` is borrowed uniquely for
         // as long as the result.
         unsafe { rows.view_mut::<T>() }
-    }
-
-    /// Puts the row at `src` into `id`'s row of `table`, replacing any row
-    /// `id` has there.
-    ///
-    /// # Safety
-    /// `src` points to one valid row of `table`.
-    pub unsafe fn put_raw(
-        &mut self,
-        table: TableId,
-        id: Id,
-        src: *const u8,
-    ) -> Result<(), TableError> {
-        let record = self
-            .tables
-            .get_mut(table)
-            .ok_or(TableError::Unknown(table))?;
-        self.ids.mark(id, EntryFlags::IN_TABLES)?;
-        let (def, rows) = record.split_mut();
-        // SAFETY: `def` is the table's definition, and `src` is as the caller
-        // states.
-        unsafe { rows.put(def, id, src, self.tick) };
-        Ok(())
-    }
-
-    /// Copies `id`'s row of `table` into `dst`. Returns whether `table` holds
-    /// a row for `id`. A table storing whole rows copies them in one piece,
-    /// padding included; one storing columns copies only the fields, leaving
-    /// the other bytes of `dst` as they are.
-    ///
-    /// # Safety
-    /// `dst` is writable for one row of `table`.
-    pub unsafe fn read_raw(
-        &self,
-        table: TableId,
-        id: Id,
-        dst: *mut u8,
-    ) -> Result<bool, TableError> {
-        let record = self.tables.get(table).ok_or(TableError::Unknown(table))?;
-        // SAFETY: `def` is the table's definition, and `dst` is as the caller
-        // states.
-        Ok(unsafe { record.rows.read(record.def(), id, dst) })
-    }
-
-    /// Calls `f` with the offset within a row of each field of `table`, and
-    /// where `id`'s value of that field lies. Returns whether `table` holds a
-    /// row for `id`.
-    pub(crate) fn table_fields(
-        &self,
-        table: TableId,
-        id: Id,
-        f: impl FnMut(usize, NonNull<u8>),
-    ) -> Result<bool, TableError> {
-        let record = self.tables.get(table).ok_or(TableError::Unknown(table))?;
-        Ok(record.rows.fields_of(record.def(), id, f))
-    }
-
-    /// Removes `id`'s row of `table`. Returns whether `table` held one.
-    pub fn evict_in(&mut self, table: TableId, id: Id) -> Result<bool, TableError> {
-        let record = self
-            .tables
-            .get_mut(table)
-            .ok_or(TableError::Unknown(table))?;
-        Ok(record.rows.evict(id, self.tick))
     }
 
     /// Destroys `id`, its row, its row in every table, and its edges. Sources
@@ -1060,7 +631,7 @@ impl Storage {
 
         if flags.contains(EntryFlags::IN_TABLES) {
             for table in self.tables.iter_mut() {
-                table.rows.evict(id, self.tick);
+                table.evict(id, self.tick);
             }
         }
     }
@@ -1110,12 +681,12 @@ impl Storage {
     }
 }
 
-/// Ids reserved by [`Storage::reserve`], each in a slot, whose records are
+/// Ids reserved by [`db::reserve`], each in a slot, whose records are
 /// created by filling the slots. A record is live once its slot is filled.
 /// Slots left unfilled when this is dropped become records with no
 /// components.
 pub struct Reserved<'s, const N: usize> {
-    storage: &'s mut Storage,
+    db: &'s mut Database,
     ids: [Id; N],
     /// Which slots hold a record.
     placed: [bool; N],
@@ -1153,10 +724,7 @@ impl<const N: usize> Reserved<'_, N> {
         // SAFETY: `id` is taken and unplaced, `S::id()` is the set of
         // `S::Components`, and its typed values write each component with a
         // column in field order.
-        unsafe {
-            self.storage
-                .place(id, S::id(), Typed::<S::Components>(values))
-        };
+        unsafe { self.db.place(id, S::id(), Typed::<S::Components>(values)) };
     }
 
     /// Creates the record of each of `slots`, holding its value of `values`.
@@ -1180,7 +748,7 @@ impl<const N: usize> Reserved<'_, N> {
         let taken = slots.map(|slot| self.fill(slot));
         // SAFETY: as in `insert`, for every slot.
         unsafe {
-            self.storage
+            self.db
                 .place_many(S::id(), &taken, values.map(Typed::<S::Components>))
         };
     }
@@ -1192,12 +760,12 @@ impl<const N: usize> Reserved<'_, N> {
 
 impl<const N: usize> Drop for Reserved<'_, N> {
     fn drop(&mut self) {
-        let Storage {
+        let Database {
             ids,
             archetypes,
             tick,
             ..
-        } = self.storage;
+        } = self.db;
 
         for (&id, &placed) in self.ids.iter().zip(&self.placed) {
             if !placed {
@@ -1207,8 +775,8 @@ impl<const N: usize> Drop for Reserved<'_, N> {
     }
 }
 
-// Storage can be shared and moved across threads.
+// db can be shared and moved across threads.
 const _: () = {
     const fn shared_across_threads<T: Send + Sync>() {}
-    shared_across_threads::<Storage>();
+    shared_across_threads::<Database>();
 };

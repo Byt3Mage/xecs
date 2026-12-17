@@ -15,6 +15,18 @@ pub struct Shape {
     fingerprint: Fingerprint,
 }
 
+impl PartialEq for Shape {
+    /// Shapes are equal when their layouts and structures are, names and
+    /// aliases included. Fingerprints are compared first, as a fast test.
+    fn eq(&self, other: &Self) -> bool {
+        (self.fingerprint == other.fingerprint)
+            && (self.layout == other.layout)
+            && (self.kind == other.kind)
+    }
+}
+
+impl Eq for Shape {}
+
 /// Hashes identifying a shape. Equal fingerprints are a fast test, confirmed
 /// by comparing the shapes themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,6 +145,29 @@ pub enum Kind {
     Union(Tag, &'static [Variant]),
 }
 
+impl PartialEq for Kind {
+    /// Fields and variants are compared by name, in any order: within one
+    /// structure or union, no two share a name.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Kind::Leaf(a), Kind::Leaf(b)) => a == b,
+            (Kind::Str(a), Kind::Str(b)) => a == b,
+            (Kind::Array(a, n), Kind::Array(b, m)) => (n == m) && (a == b),
+            (Kind::Struct(a), Kind::Struct(b)) => same_items(a, b),
+            (Kind::Union(t, a), Kind::Union(u, b)) => (t == u) && same_items(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Kind {}
+
+/// Whether `a` and `b` hold equal items, in any order. No two items of
+/// either are equal.
+fn same_items<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    (a.len() == b.len()) && a.iter().all(|x| b.contains(x))
+}
+
 /// The integer type of a union's tag, stored at offset 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tag {
@@ -156,7 +191,7 @@ impl Tag {
 
 /// A named field at a byte offset within its parent. Its aliases are former
 /// names, matched when data saved under an older shape is loaded.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
@@ -192,6 +227,17 @@ pub struct Variant {
     pub value: u64,
     pub fields: &'static [Field],
 }
+
+impl PartialEq for Variant {
+    fn eq(&self, other: &Self) -> bool {
+        (self.name == other.name)
+            && (self.aliases == other.aliases)
+            && (self.value == other.value)
+            && same_items(self.fields, other.fields)
+    }
+}
+
+impl Eq for Variant {}
 
 impl Variant {
     #[inline]
@@ -490,11 +536,6 @@ impl Shape {
     pub const fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
     }
-
-    #[inline]
-    pub(crate) const fn flags(&self) -> Flags {
-        self.flags
-    }
 }
 
 /// The bytes of the kinds that are not leaves in fingerprints, after the
@@ -705,14 +746,6 @@ const fn check_fields(size: usize, align: usize, start: usize, fields: &'static 
         }
         i += 1;
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum InvalidValue {
-    #[error("expected shape size {exp}, got bytes length {got}")]
-    SizeMismatch { exp: usize, got: usize },
-    #[error("the leaf or union tag at byte {0} is out of range")]
-    InvalidOffset(usize),
 }
 
 /// Folds the flags of `fields` into `flags`, returning the bytes they cover.

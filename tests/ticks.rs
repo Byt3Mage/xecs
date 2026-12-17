@@ -1,8 +1,6 @@
 use std::error::Error;
 
-use xecs::{
-    Database, Query, ReadOnlyData, Relation, SliceData, Storage, Table, TableRow, Tick, schema, set,
-};
+use xecs::{Database, Query, ReadOnlyData, SliceData, Table, Tick, schema, set};
 
 schema! {
     namespace test::ticks;
@@ -21,21 +19,15 @@ set!(pub Body = (Pos, Vel));
 set!(pub Still = (Pos, Frozen));
 
 /// How many archetypes `query` visits for changes at or after `since`.
-fn changed<D: SliceData + ReadOnlyData>(
-    query: &mut Query<D>,
-    storage: &Storage,
-    since: Tick,
-) -> usize {
+fn changed<D: SliceData + ReadOnlyData>(query: &mut Query<D>, db: &Database, since: Tick) -> usize {
     let mut n = 0;
-    query
-        .read_archetype_since(storage, since, |_| n += 1)
-        .unwrap();
+    query.read_archetype_since(db, since, |_| n += 1).unwrap();
     n
 }
 
 #[test]
 fn the_tick_starts_at_zero_and_advances() {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     assert_eq!(s.tick(), Tick::ZERO);
     assert_eq!(Tick::default(), Tick::ZERO);
     let first = s.advance_tick();
@@ -47,7 +39,7 @@ fn the_tick_starts_at_zero_and_advances() {
 
 #[test]
 fn writes_stamp_only_the_columns_written() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Body>((1.0, 2.0))?;
     let mut pos = Query::<&Pos>::new(&s);
     let mut vel = Query::<&Vel>::new(&s);
@@ -65,7 +57,7 @@ fn writes_stamp_only_the_columns_written() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn adding_and_removing_rows_stamps_the_archetypes() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Body>((1.0, 2.0))?;
     let b = s.insert::<Body>((3.0, 4.0))?;
     let _ = s.insert::<Pos>(0.0)?;
@@ -92,7 +84,7 @@ fn adding_and_removing_rows_stamps_the_archetypes() -> Result<(), Box<dyn Error>
 
 #[test]
 fn mutable_access_stamps_and_reading_does_not() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Body>((1.0, 2.0))?;
     let mut pos = Query::<&Pos>::new(&s);
     let mut vel = Query::<&Vel>::new(&s);
@@ -116,7 +108,7 @@ fn mutable_access_stamps_and_reading_does_not() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn since_runs_skip_unchanged_archetypes() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Body>((1.0, 2.0))?;
     let _ = s.insert::<Still>((7.0, Frozen))?;
     let mut pos = Query::<&Pos>::new(&s);
@@ -146,7 +138,7 @@ fn since_runs_skip_unchanged_archetypes() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn two_readers_each_see_what_they_have_not_read() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Body>((1.0, 2.0))?;
     let mut pos = Query::<&Pos>::new(&s);
 
@@ -173,7 +165,7 @@ fn two_readers_each_see_what_they_have_not_read() -> Result<(), Box<dyn Error>> 
 
 #[test]
 fn table_writes_stamp_the_table() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(0.0)?;
     let b = s.insert::<Pos>(0.0)?;
     let ticks = s.table_ticks::<Score>();
@@ -216,7 +208,7 @@ fn table_writes_stamp_the_table() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn reading_a_table_in_a_query_does_not_stamp_it() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(0.0)?;
     s.put(a, Score { points: 4 })?;
     let mut pos = Query::<&Pos>::new(&s);
@@ -233,7 +225,7 @@ fn reading_a_table_in_a_query_does_not_stamp_it() -> Result<(), Box<dyn Error>> 
 
 #[test]
 fn relation_writes_stamp_the_relation() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(0.0)?;
     let b = s.insert::<Pos>(0.0)?;
     let c = s.insert::<Pos>(0.0)?;
@@ -272,7 +264,7 @@ fn relation_writes_stamp_the_relation() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn edge_payload_writes_stamp_the_edge_column() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(0.0)?;
     let b = s.insert::<Pos>(0.0)?;
     s.relate_with::<Holds>(a, b, 1)?;
@@ -291,26 +283,10 @@ fn edge_payload_writes_stamp_the_edge_column() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn database_forwards_ticks() -> Result<(), Box<dyn Error>> {
-    let mut db = Database::new();
-    let a = db.insert::<Pos>(0.0)?;
-    let t = db.advance_tick();
-    assert_eq!(db.tick(), t);
-    db.put(a, Score { points: 1 })?;
-    db.relate_with::<Likes>(a, a, 1.0)?;
-    assert_eq!(db.table_ticks::<Score>().rows(), t);
-    assert_eq!(db.relation_written::<Likes>(), t);
-
-    assert_eq!(db.table_ticks_in(Score::KEY.id())?.latest(), t);
-    assert_eq!(db.relation_written_in(Likes::RELATION.id())?, t);
-    Ok(())
-}
-
-#[test]
-#[should_panic(expected = "past the storage's tick")]
-fn a_since_from_another_storage_past_this_ones_tick_panics() {
-    let s = Storage::new();
-    let mut other = Storage::new();
+#[should_panic(expected = "past the db's tick")]
+fn a_since_from_another_database_past_this_ones_tick_panics() {
+    let s = Database::new();
+    let mut other = Database::new();
     let _ = other.advance_tick();
     let since = other.advance_tick();
     let mut pos = Query::<&Pos>::new(&s);

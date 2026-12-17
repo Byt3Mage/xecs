@@ -1,4 +1,4 @@
-use xecs::{Database, Id, Native, Opt, Shape, shape::Field};
+use xecs::{Id, Native, Opt, Shape, shape::Field};
 
 #[derive(Clone, Copy, Native)]
 #[repr(C)]
@@ -61,10 +61,9 @@ enum Rearmed {
 }
 
 /// Whether `a` and `b` intern to the same shape.
+/// Whether `a` and `b` are the same shape.
 fn same(a: &'static Shape, b: &'static Shape) -> bool {
-    let mut db = Database::new();
-    let schema = db.schema_mut();
-    schema.intern(a) == schema.intern(b)
+    a == b
 }
 
 #[test]
@@ -177,7 +176,7 @@ fn variant_names_are_logical() {
 }
 
 #[test]
-fn equal_layouts_intern_to_one_shape() {
+fn equal_layouts_are_one_shape() {
     static FIELDS: [Field; 2] = [
         Field::new("b", 4, u16::SHAPE),
         Field::new("a", 0, u32::SHAPE),

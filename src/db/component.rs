@@ -1,15 +1,15 @@
 use std::alloc::Layout;
 
 use crate::{
+    db::{relation::RelationDef, set::SetId},
     macros::declare_id,
     schema::{DataType, DefaultFn, Shape},
-    storage::{relation::RelationDef, set::SetId},
     utils::{KeySlot, str_eq},
 };
 
 declare_id!(ComponentId, "C");
 
-/// What storage needs to store a component.
+/// What the database needs to store a component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComponentDef {
     layout: Layout,
@@ -49,7 +49,7 @@ impl ComponentDef {
 }
 
 /// A static component: the slot holding its id, its path, which is its
-/// identity, what storage registers, and what the schema registers.
+/// identity, what the database registers, and what the schema registers.
 #[derive(Debug)]
 pub struct ComponentKey {
     slot: &'static KeySlot,
@@ -98,10 +98,10 @@ impl ComponentKey {
         }
     }
 
-    /// The component's id, the same in every storage of the process.
+    /// The component's id, the same in every db of the process.
     ///
     /// # Panics
-    /// Panics if no storage has been created yet, or the key is not in
+    /// Panics if no db has been created yet, or the key is not in
     /// `COMPONENT_KEYS`.
     #[inline(always)]
     pub fn id(&self) -> ComponentId {
@@ -178,7 +178,7 @@ impl ComponentKey {
 #[cold]
 #[inline(never)]
 pub(crate) fn unassigned(kind: &str, path: &str) -> ! {
-    panic!("static {kind} `{path}` has no id: no storage exists yet, or its key is not registered")
+    panic!("static {kind} `{path}` has no id: no db exists yet, or its key is not registered")
 }
 
 /// Every static component. A component's id is its position.

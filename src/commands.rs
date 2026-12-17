@@ -1,13 +1,13 @@
 use std::mem::{self, size_of};
 
 use crate::{
+    db::{Database, Relation, SetDef, TableRow, ValuesOf},
     id::{Id, allocator::IdsExhausted},
-    storage::{Relation, SetDef, Storage, TableRow, ValuesOf},
 };
 
-/// Applies one command to a storage: the id it acts on and its payload, read
+/// Applies one command to a db: the id it acts on and its payload, read
 /// unaligned. Returns whether the command did anything.
-type ApplyFn = unsafe fn(&mut Storage, Id, *const u8) -> bool;
+type ApplyFn = unsafe fn(&mut Database, Id, *const u8) -> bool;
 
 /// One recorded command, followed in the buffer by `len` payload bytes.
 #[derive(Clone, Copy)]
@@ -37,22 +37,18 @@ impl CommandBuffer {
         self.bytes.is_empty()
     }
 
-    /// Records into this buffer, reserving the ids it creates from `storage`.
+    /// Records into this buffer, reserving the ids it creates from `db`.
     #[inline]
-    pub fn record<'a>(&'a mut self, storage: &'a (impl AsRef<Storage> + ?Sized)) -> Commands<'a> {
-        Commands {
-            storage: storage.as_ref(),
-            buf: self,
-        }
+    pub fn record<'a>(&'a mut self, db: &'a Database) -> Commands<'a> {
+        Commands { db, buf: self }
     }
 
-    /// Applies every command to `storage`, in the order recorded, and empties
+    /// Applies every command to `db`, in the order recorded, and empties
     /// the buffer. A command whose ids are not alive when it is applied, or
     /// whose relating fails, does nothing. Returns how many commands did
     /// nothing.
-    pub fn apply(&mut self, storage: &mut (impl AsMut<Storage> + ?Sized)) -> usize {
-        let storage = storage.as_mut();
-        storage.settle();
+    pub fn apply(&mut self, db: &mut Database) -> usize {
+        db.settle();
 
         let bytes = mem::take(&mut self.bytes);
         let mut skipped = 0;
@@ -65,7 +61,7 @@ impl CommandBuffer {
                 let start = bytes.as_ptr().add(at);
                 let header = start.cast::<Header>().read_unaligned();
                 let payload = start.add(size_of::<Header>());
-                skipped += !(header.apply)(storage, header.id, payload) as usize;
+                skipped += !(header.apply)(db, header.id, payload) as usize;
                 at += size_of::<Header>() + (header.len as usize);
             }
         }
@@ -102,10 +98,10 @@ impl CommandBuffer {
 }
 
 /// Records commands into a [`CommandBuffer`]. An id it creates is reserved
-/// from the `Storage`, and becomes live, with no components, when ids are next
+/// from the `db`, and becomes live, with no components, when ids are next
 /// created or deleted there: when the buffer is applied, at the latest.
 pub struct Commands<'a> {
-    storage: &'a Storage,
+    db: &'a Database,
     buf: &'a mut CommandBuffer,
 }
 
@@ -113,14 +109,14 @@ impl Commands<'_> {
     /// Reserves an [Id] with no components.
     #[inline]
     pub fn insert_empty(&mut self) -> Result<Id, IdsExhausted> {
-        self.storage.ids.reserve()
+        self.db.ids.reserve()
     }
 
     /// Reserves an [Id] and records writing `values`, one per component of
     /// `S`, to it.
     #[inline]
     pub fn insert<S: SetDef>(&mut self, values: ValuesOf<S>) -> Result<Id, IdsExhausted> {
-        let id = self.storage.ids.reserve()?;
+        let id = self.db.ids.reserve()?;
         self.write::<S>(id, values);
         Ok(id)
     }
@@ -192,43 +188,33 @@ mod apply {
 
     /// # Safety
     /// `payload` points to a `ValuesOf<S>`.
-    pub(super) unsafe fn write<S: SetDef>(
-        storage: &mut Storage,
-        id: Id,
-        payload: *const u8,
-    ) -> bool {
+    pub(super) unsafe fn write<S: SetDef>(db: &mut Database, id: Id, payload: *const u8) -> bool {
         // SAFETY: forwarded from the caller.
-        storage
-            .write::<S>(id, unsafe {
-                payload.cast::<ValuesOf<S>>().read_unaligned()
-            })
-            .is_ok()
+        db.write::<S>(id, unsafe {
+            payload.cast::<ValuesOf<S>>().read_unaligned()
+        })
+        .is_ok()
     }
 
-    pub(super) unsafe fn remove<S: SetDef>(storage: &mut Storage, id: Id, _: *const u8) -> bool {
-        storage.remove::<S>(id).is_ok()
+    pub(super) unsafe fn remove<S: SetDef>(db: &mut Database, id: Id, _: *const u8) -> bool {
+        db.remove::<S>(id).is_ok()
     }
 
-    pub(super) unsafe fn delete(storage: &mut Storage, id: Id, _: *const u8) -> bool {
-        storage.delete(id).is_ok()
+    pub(super) unsafe fn delete(db: &mut Database, id: Id, _: *const u8) -> bool {
+        db.delete(id).is_ok()
     }
 
     /// # Safety
     /// `payload` points to a `T`.
-    pub(super) unsafe fn put<T: TableRow>(
-        storage: &mut Storage,
-        id: Id,
-        payload: *const u8,
-    ) -> bool {
+    pub(super) unsafe fn put<T: TableRow>(db: &mut Database, id: Id, payload: *const u8) -> bool {
         // SAFETY: forwarded from the caller.
-        storage
-            .put(id, unsafe { payload.cast::<T>().read_unaligned() })
+        db.put(id, unsafe { payload.cast::<T>().read_unaligned() })
             .is_ok()
     }
 
-    pub(super) unsafe fn evict<T: TableRow>(storage: &mut Storage, id: Id, _: *const u8) -> bool {
-        storage.is_alive(id) && {
-            storage.evict::<T>(id);
+    pub(super) unsafe fn evict<T: TableRow>(db: &mut Database, id: Id, _: *const u8) -> bool {
+        db.is_alive(id) && {
+            db.evict::<T>(id);
             true
         }
     }
@@ -236,24 +222,24 @@ mod apply {
     /// # Safety
     /// `payload` points to an `(Id, R::Payload)`.
     pub(super) unsafe fn relate<R: Relation>(
-        storage: &mut Storage,
+        db: &mut Database,
         src: Id,
         payload: *const u8,
     ) -> bool {
         // SAFETY: forwarded from the caller.
         let (tgt, payload) = unsafe { payload.cast::<(Id, R::Payload)>().read_unaligned() };
-        storage.relate_with::<R>(src, tgt, payload).is_ok()
+        db.relate_with::<R>(src, tgt, payload).is_ok()
     }
 
     /// # Safety
     /// `payload` points to an `Id`.
     pub(super) unsafe fn unrelate<R: Relation>(
-        storage: &mut Storage,
+        db: &mut Database,
         src: Id,
         payload: *const u8,
     ) -> bool {
         // SAFETY: forwarded from the caller.
         let tgt = unsafe { payload.cast::<Id>().read_unaligned() };
-        storage.unrelate::<R>(src, tgt).is_ok()
+        db.unrelate::<R>(src, tgt).is_ok()
     }
 }

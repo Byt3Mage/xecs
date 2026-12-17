@@ -123,16 +123,6 @@ impl<I: DenseId, T> IdVec<I, T> {
         Some(id)
     }
 
-    #[inline(always)]
-    pub(crate) fn get(&self, id: I) -> Option<&T> {
-        self.items.get(id.index())
-    }
-
-    #[inline(always)]
-    pub(crate) fn get_mut(&mut self, id: I) -> Option<&mut T> {
-        self.items.get_mut(id.index())
-    }
-
     /// Items `a` and `b`, both writable.
     ///
     /// # Panics
@@ -159,6 +149,24 @@ impl<I: DenseId, T> IdVec<I, T> {
     #[inline]
     pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
         self.items.iter_mut()
+    }
+}
+
+impl<I: DenseId, T> FromIterator<T> for IdVec<I, T> {
+    /// The items in order, the first with id 0.
+    ///
+    /// # Panics
+    /// Panics if an item would have an id past the largest.
+    fn from_iter<It: IntoIterator<Item = T>>(items: It) -> Self {
+        let items: Vec<T> = items.into_iter().collect();
+        assert!(
+            items.is_empty() || I::from_index(items.len() - 1).is_some(),
+            "more items than ids"
+        );
+        Self {
+            items,
+            marker: PhantomData,
+        }
     }
 }
 

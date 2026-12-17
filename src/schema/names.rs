@@ -1,30 +1,25 @@
-use std::fmt;
-
-use hashbrown::HashTable;
+use std::{collections::HashMap, fmt, sync::OnceLock};
 
 use crate::{
-    load::TemplateId,
-    schema::{
-        shapes::ShapeId,
-        strings::{Strings, Sym},
+    db::{
+        self, COMPONENT_KEYS, ComponentId, ComponentKey, RELATION_KEYS, RelationId, RelationKey,
+        TABLE_KEYS, TableId, TableKey,
     },
-    storage::{ComponentId, RelationId, TableId},
+    schema::{Leaf, Shape, TYPE_KEYS, TypeKey},
 };
 
-/// What a name defines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// What a name defines. Types are equal when their shapes are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Def {
     /// A namespace: a name with names under it, and nothing else.
     Namespace,
-    Type(ShapeId),
+    Type(&'static Shape),
     /// A built-in type that takes arguments.
     Generic(Generic),
     Component(ComponentId),
     /// A relation, and with it its component.
     Relation(RelationId),
     Table(TableId),
-    /// Records to create together, from text.
-    Template(TemplateId),
 }
 
 /// The built-in types that take arguments.
@@ -40,200 +35,223 @@ impl fmt::Display for Def {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Def::Namespace => write!(f, "a namespace"),
-            Def::Type(s) => write!(f, "type {s}"),
+            Def::Type(_) => write!(f, "a type"),
             Def::Generic(_) => write!(f, "a built-in type"),
             Def::Component(c) => write!(f, "component {c}"),
             Def::Relation(r) => write!(f, "relation {r}"),
             Def::Table(t) => write!(f, "table {t}"),
-            Def::Template(t) => write!(f, "template {t}"),
         }
     }
 }
 
-/// A name could not be claimed. Nothing was claimed.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum NameError {
+/// A name could not be claimed.
+#[derive(Debug, thiserror::Error)]
+enum NameError {
     #[error("`{0}` is not a name: expected identifiers joined by `::`")]
-    Invalid(Box<str>),
+    Invalid(&'static str),
     #[error("`{name}` is already {by}")]
-    Taken { name: Box<str>, by: Def },
+    Taken { name: &'static str, by: Def },
     #[error("`{0}` is given more than once")]
-    Repeated(Box<str>),
+    Repeated(&'static str),
 }
 
-impl NameError {
-    /// The name, or the part of it, that could not be claimed.
-    pub fn name(&self) -> &str {
-        match self {
-            NameError::Invalid(name) | NameError::Repeated(name) => name,
-            NameError::Taken { name, .. } => name,
-        }
-    }
-}
-
+#[derive(Clone, Copy)]
 struct Entry {
-    name: Sym,
+    name: &'static str,
     def: Def,
-    /// The name the item was declared under: the entry's own name, or, for
-    /// an alias, the name it was declared with.
-    primary: Sym,
 }
 
-/// Every name of one schema, each a sequence of identifiers joined by `::`.
-/// Each name defines one thing: a namespace, or an item. An item has no
-/// names under it, and an alias is a second name for the same item. Every
-/// namespace above a name is a name too.
-#[derive(Default)]
-pub(crate) struct Names {
-    entries: Vec<Entry>,
-    /// The index of every entry, hashed by its name.
-    index: HashTable<u32>,
+/// Every name of the process, each a sequence of identifiers joined by
+/// `::`. Each name defines one thing: a namespace, or an item. An item has
+/// no names under it, and an alias is a second name for the same item.
+/// Every namespace above a name is a name too.
+///
+/// Entries are sorted by name, so the names under one namespace are
+/// contiguous.
+pub struct Catalog {
+    entries: Box<[Entry]>,
 }
 
-impl Names {
-    #[inline]
-    fn entry(&self, strings: &Strings, name: &str) -> Option<&Entry> {
-        let entries = &self.entries;
-        self.index
-            .find(strings.hash(name), |&i| {
-                strings.get(entries[i as usize].name) == name
-            })
-            .map(|&i| &entries[i as usize])
+impl Catalog {
+    /// The catalog of every built-in type and static declaration, built on
+    /// first use, after every static declaration has its id.
+    ///
+    /// # Panics
+    /// Panics if two static declarations claim one name, or a name lies
+    /// under an item.
+    pub fn get() -> &'static Catalog {
+        static CATALOG: OnceLock<Catalog> = OnceLock::new();
+        CATALOG.get_or_init(|| {
+            db::assign_static_ids();
+            Builder::default().build()
+        })
     }
 
     /// What `name` defines.
     #[inline]
-    pub(crate) fn find(&self, strings: &Strings, name: &str) -> Option<Def> {
-        self.entry(strings, name).map(|e| e.def)
-    }
-
-    /// The item declared under `name`, with the aliases declared with it in
-    /// the order they were claimed, if `name` is the name an item was
-    /// declared under.
-    pub(crate) fn declared<'a>(
-        &'a self,
-        strings: &'a Strings,
-        name: &str,
-    ) -> Option<(Def, impl Iterator<Item = &'a str> + use<'a>)> {
-        let entry = self.entry(strings, name)?;
-        if (entry.def == Def::Namespace) || (entry.primary != entry.name) {
-            return None;
-        }
-        let primary = entry.primary;
-        let aliases = self
-            .entries
-            .iter()
-            .filter(move |e| (e.primary == primary) && (e.name != primary))
-            .map(|e| strings.get(e.name));
-        Some((entry.def, aliases))
+    pub fn find(&self, name: &str) -> Option<Def> {
+        self.entries
+            .binary_search_by(|e| e.name.cmp(name))
+            .ok()
+            .map(|i| self.entries[i].def)
     }
 
     /// The names directly under the namespace `name`, the root for `""`,
-    /// each with what it defines, in the order they were claimed.
-    pub(crate) fn children<'a>(
+    /// each with what it defines, in name order. `None` if `name` is not a
+    /// namespace.
+    pub fn children<'a>(
         &'a self,
-        strings: &'a Strings,
         name: &'a str,
-    ) -> Option<impl Iterator<Item = (&'a str, Def)>> {
-        if !name.is_empty() && (self.find(strings, name)? != Def::Namespace) {
-            return None;
-        }
+    ) -> Option<impl Iterator<Item = (&'static str, Def)> + 'a> {
+        let under: &[Entry] = if name.is_empty() {
+            &self.entries
+        } else {
+            if self.find(name)? != Def::Namespace {
+                return None;
+            }
+            let start = self
+                .entries
+                .partition_point(|e| e.name.bytes().lt(name.bytes().chain(*b"::")));
+            let len = self.entries[start..]
+                .iter()
+                .take_while(|e| strip_namespace(e.name, name).is_some())
+                .count();
+            &self.entries[start..(start + len)]
+        };
 
-        Some(self.entries.iter().filter_map(move |e| {
-            let full = strings.get(e.name);
+        Some(under.iter().filter_map(move |e| {
             let rest = if name.is_empty() {
-                full
+                e.name
             } else {
-                full.strip_prefix(name)?.strip_prefix("::")?
+                strip_namespace(e.name, name)?
             };
             (!rest.contains("::")).then_some((rest, e.def))
         }))
     }
+}
 
-    /// Checks that `claims` are valid, distinct names that `insert` can
-    /// claim: none is taken, none lies under an item, and none lies under
-    /// another.
-    pub(crate) fn check(&self, strings: &Strings, claims: &[&str]) -> Result<(), NameError> {
-        for (i, &name) in claims.iter().enumerate() {
-            if !is_valid_name(name) {
-                return Err(NameError::Invalid(name.into()));
-            }
-            if claims[..i].contains(&name) {
-                return Err(NameError::Repeated(name.into()));
-            }
+/// `name` without the namespace `space` and the `::` after it, if `name`
+/// lies under `space`.
+fn strip_namespace<'n>(name: &'n str, space: &str) -> Option<&'n str> {
+    name.strip_prefix(space)?.strip_prefix("::")
+}
 
-            for space in namespaces(name) {
-                match self.find(strings, space) {
+/// Collects claims, checking each against those before it.
+#[derive(Default)]
+struct Builder {
+    defs: HashMap<&'static str, Def>,
+}
+
+impl Builder {
+    fn build(mut self) -> Catalog {
+        for leaf in Leaf::ALL {
+            self.claim_static("type", leaf.name(), &[], Def::Type(leaf.shape()));
+        }
+        self.claim_static("type", "Str", &[], Def::Generic(Generic::Str));
+        self.claim_static("type", "Opt", &[], Def::Generic(Generic::Opt));
+
+        for key in by_path(&TYPE_KEYS, TypeKey::path) {
+            self.claim_static("type", key.path(), &[], Def::Type(key.shape()));
+        }
+
+        for key in by_path(&COMPONENT_KEYS, ComponentKey::path) {
+            if !key.def().is_managed() {
+                let def = Def::Component(key.id());
+                self.claim_static("component", key.path(), key.aliases(), def);
+            }
+        }
+
+        for key in by_path(&RELATION_KEYS, RelationKey::path) {
+            let def = Def::Relation(key.id());
+            self.claim_static("relation", key.path(), key.aliases(), def);
+        }
+
+        for key in by_path(&TABLE_KEYS, TableKey::path) {
+            let def = Def::Table(key.id());
+            self.claim_static("table", key.path(), key.aliases(), def);
+        }
+
+        let mut entries: Box<[Entry]> = self
+            .defs
+            .into_iter()
+            .map(|(name, def)| Entry { name, def })
+            .collect();
+        entries.sort_unstable_by_key(|e| e.name);
+        Catalog { entries }
+    }
+
+    /// Claims `name` and `aliases` for the static `def`, a `kind`.
+    ///
+    /// # Panics
+    /// Panics if any of them cannot be claimed.
+    fn claim_static(&mut self, kind: &str, name: &'static str, aliases: &[&'static str], def: Def) {
+        if let Err(e) = self.claim(name, aliases, def) {
+            panic!("static {kind} `{name}`: {e}");
+        }
+    }
+
+    /// Claims `name` and `aliases` for `def`, adding the namespaces above
+    /// them. Nothing is claimed unless every name can be: each is valid,
+    /// given once, not taken, not under an item, and not above another.
+    fn claim(
+        &mut self,
+        name: &'static str,
+        aliases: &[&'static str],
+        def: Def,
+    ) -> Result<(), NameError> {
+        let claims = || std::iter::once(name).chain(aliases.iter().copied());
+
+        for (i, claim) in claims().enumerate() {
+            if !is_valid_name(claim) {
+                return Err(NameError::Invalid(claim));
+            }
+            if claims().take(i).any(|c| c == claim) {
+                return Err(NameError::Repeated(claim));
+            }
+            for space in namespaces(claim) {
+                match self.defs.get(space) {
                     Some(Def::Namespace) | None => {}
-                    Some(by) => {
-                        return Err(NameError::Taken {
-                            name: space.into(),
-                            by,
-                        });
-                    }
+                    Some(&by) => return Err(NameError::Taken { name: space, by }),
                 }
             }
-            if let Some(by) = self.find(strings, name) {
-                return Err(NameError::Taken {
-                    name: name.into(),
-                    by,
-                });
+            if let Some(&by) = self.defs.get(claim) {
+                return Err(NameError::Taken { name: claim, by });
             }
-
-            if claims
-                .iter()
-                .any(|&other| namespaces(other).any(|s| s == name))
-            {
+            if claims().any(|other| namespaces(other).any(|s| s == claim)) {
                 return Err(NameError::Taken {
-                    name: name.into(),
+                    name: claim,
                     by: Def::Namespace,
                 });
             }
         }
+
+        for claim in claims() {
+            for space in namespaces(claim) {
+                self.defs.entry(space).or_insert(Def::Namespace);
+            }
+            self.defs.insert(claim, def);
+        }
         Ok(())
     }
+}
 
-    /// Claims `claims` for `def`, adding the namespaces above them. The
-    /// first claim is the name `def` is declared under, and the rest are its
-    /// aliases. `check` accepted `claims`.
-    pub(crate) fn insert(&mut self, strings: &mut Strings, claims: &[&str], def: Def) {
-        let Some(&first) = claims.first() else {
-            return;
-        };
-        let primary = strings.intern(first);
-        for &name in claims {
-            for space in namespaces(name) {
-                if self.find(strings, space).is_none() {
-                    let space = strings.intern(space);
-                    self.push(strings, space, Def::Namespace, space);
-                }
-            }
-            let name = strings.intern(name);
-            self.push(strings, name, def, primary);
-        }
-    }
-
-    /// Adds `name`, which is not yet a name, for `def`.
-    fn push(&mut self, strings: &Strings, name: Sym, def: Def, primary: Sym) {
-        let hash = strings.hash(strings.get(name));
-        let i = u32::try_from(self.entries.len()).expect("a schema holds at most u32::MAX names");
-        self.entries.push(Entry { name, def, primary });
-
-        let entries = &self.entries;
-        self.index.insert_unique(hash, i, |&i| {
-            strings.hash(strings.get(entries[i as usize].name))
-        });
-    }
+/// `keys` ordered by path, so that a conflict between two static
+/// declarations is reported the same way in every build. Ids do not depend
+/// on this order.
+fn by_path<K>(keys: &[&'static K], path: fn(&K) -> &'static str) -> Vec<&'static K> {
+    let mut keys = keys.to_vec();
+    keys.sort_unstable_by_key(|k| path(k));
+    keys
 }
 
 /// The namespaces above `name`, outermost first: `a` and `a::b` for
 /// `a::b::C`.
-fn namespaces(name: &str) -> impl Iterator<Item = &str> {
+fn namespaces(name: &'static str) -> impl Iterator<Item = &'static str> {
     name.match_indices("::").map(|(i, _)| &name[..i])
 }
 
 /// Whether `name` is one or more identifiers joined by `::`.
-pub(crate) fn is_valid_name(name: &str) -> bool {
+fn is_valid_name(name: &str) -> bool {
     name.split("::").all(|segment| {
         let mut chars = segment.chars();
         chars

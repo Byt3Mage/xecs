@@ -1,12 +1,12 @@
 use std::{marker::PhantomData, ptr::NonNull};
 
 use crate::{
-    id::Id,
-    query::access::{Access, Match, Target},
-    storage::{
-        Archetype, Component, ComponentTuple, RelMut, RelRef, Relation, RowStore, Storage,
+    db::{
+        Archetype, Component, ComponentTuple, Database, RelMut, RelRef, Relation, RowStore,
         TableRow, TableRows,
     },
+    id::Id,
+    query::access::{Access, Match, Target},
 };
 
 /// Data a query fetches for each matched row.
@@ -35,20 +35,20 @@ pub unsafe trait QueryData {
     fn resolve(archetype: &Archetype) -> Option<Self::State>;
 
     /// # Safety
-    /// `state` was resolved for `archetype`, an archetype of `storage`.
-    unsafe fn fetch(state: Self::State, storage: &Storage, archetype: &Archetype) -> Self::Fetch;
+    /// `state` was resolved for `archetype`, an archetype of `db`.
+    unsafe fn fetch(state: Self::State, db: &Database, archetype: &Archetype) -> Self::Fetch;
 
     /// The latest tick of what the term reads or writes in `archetype`, an
-    /// archetype of `storage` that `state` was resolved for. Rows added and
+    /// archetype of `db` that `state` was resolved for. Rows added and
     /// removed are not counted; the query reads those from the archetype.
-    fn written(state: Self::State, storage: &Storage, archetype: &Archetype) -> u64;
+    fn written(state: Self::State, db: &Database, archetype: &Archetype) -> u64;
 
     /// The value at `row`, or `None` to skip the row, as a join does for a
     /// row with nothing to join.
     ///
     /// # Safety
     /// - `fetch` was built for an archetype that is unchanged and has more than
-    ///   `row` rows, in a storage that is structurally unchanged.
+    ///   `row` rows, in a db that is structurally unchanged.
     /// - The caller holds the access `ACCESS` reports for `'a`.
     unsafe fn fetch_row<'a>(fetch: Self::Fetch, row: usize) -> Option<Self::Value<'a>>;
 }
@@ -102,12 +102,12 @@ unsafe impl<K: Component> QueryData for &K {
     }
 
     #[inline(always)]
-    unsafe fn fetch(col: Self::State, _: &Storage, archetype: &Archetype) -> Self::Fetch {
+    unsafe fn fetch(col: Self::State, _: &Database, archetype: &Archetype) -> Self::Fetch {
         archetype.column_ptr(col).cast()
     }
 
     #[inline(always)]
-    fn written(col: Self::State, _: &Storage, archetype: &Archetype) -> u64 {
+    fn written(col: Self::State, _: &Database, archetype: &Archetype) -> u64 {
         archetype.column(col).written()
     }
 
@@ -155,14 +155,14 @@ unsafe impl<K: Component> QueryData for &mut K {
     }
 
     #[inline(always)]
-    unsafe fn fetch(col: Self::State, storage: &Storage, archetype: &Archetype) -> Self::Fetch {
+    unsafe fn fetch(col: Self::State, db: &Database, archetype: &Archetype) -> Self::Fetch {
         let column = archetype.column(col);
-        column.stamp(storage.tick);
+        column.stamp(db.tick);
         column.data.ptr().cast()
     }
 
     #[inline(always)]
-    fn written(col: Self::State, _: &Storage, archetype: &Archetype) -> u64 {
+    fn written(col: Self::State, _: &Database, archetype: &Archetype) -> u64 {
         archetype.column(col).written()
     }
 
@@ -199,10 +199,10 @@ unsafe impl QueryData for () {
     }
 
     #[inline(always)]
-    unsafe fn fetch(_: Self::State, _: &Storage, _: &Archetype) -> Self::Fetch {}
+    unsafe fn fetch(_: Self::State, _: &Database, _: &Archetype) -> Self::Fetch {}
 
     #[inline(always)]
-    fn written(_: Self::State, _: &Storage, _: &Archetype) -> u64 {
+    fn written(_: Self::State, _: &Database, _: &Archetype) -> u64 {
         0
     }
 
@@ -229,12 +229,12 @@ unsafe impl QueryData for Id {
     }
 
     #[inline(always)]
-    fn written(_: Self::State, _: &Storage, _: &Archetype) -> u64 {
+    fn written(_: Self::State, _: &Database, _: &Archetype) -> u64 {
         0
     }
 
     #[inline(always)]
-    unsafe fn fetch(_: Self::State, _: &Storage, archetype: &Archetype) -> Self::Fetch {
+    unsafe fn fetch(_: Self::State, _: &Database, archetype: &Archetype) -> Self::Fetch {
         NonNull::from(archetype.ids()).cast()
     }
 
@@ -273,14 +273,14 @@ unsafe impl<T: QueryData> QueryData for Option<T> {
     }
 
     #[inline(always)]
-    unsafe fn fetch(state: Self::State, storage: &Storage, archetype: &Archetype) -> Self::Fetch {
+    unsafe fn fetch(state: Self::State, db: &Database, archetype: &Archetype) -> Self::Fetch {
         // SAFETY: an inner state was resolved for `archetype`.
-        state.map(|s| unsafe { T::fetch(s, storage, archetype) })
+        state.map(|s| unsafe { T::fetch(s, db, archetype) })
     }
 
     #[inline(always)]
-    fn written(state: Self::State, storage: &Storage, archetype: &Archetype) -> u64 {
-        state.map_or(0, |s| T::written(s, storage, archetype))
+    fn written(state: Self::State, db: &Database, archetype: &Archetype) -> u64 {
+        state.map_or(0, |s| T::written(s, db, archetype))
     }
 
     #[inline(always)]
@@ -314,14 +314,14 @@ pub struct TableFetch(NonNull<TableRows>);
 
 impl TableFetch {
     #[inline(always)]
-    fn new<T: TableRow>(storage: &Storage) -> Self {
-        Self(NonNull::from(&storage.tables[T::KEY.id()].rows))
+    fn new<T: TableRow>(db: &Database) -> Self {
+        Self(NonNull::from(&db.tables[T::KEY.id()]))
     }
 
     /// The latest tick of table `T`'s rows and columns.
     #[inline(always)]
-    fn written<T: TableRow>(storage: &Storage) -> u64 {
-        storage.tables[T::KEY.id()].rows.data().latest()
+    fn written<T: TableRow>(db: &Database) -> u64 {
+        db.tables[T::KEY.id()].data().latest()
     }
 }
 
@@ -339,13 +339,13 @@ unsafe impl<T: TableRow> QueryData for Table<&T> {
     }
 
     #[inline(always)]
-    unsafe fn fetch(_: Self::State, storage: &Storage, _: &Archetype) -> Self::Fetch {
-        TableFetch::new::<T>(storage)
+    unsafe fn fetch(_: Self::State, db: &Database, _: &Archetype) -> Self::Fetch {
+        TableFetch::new::<T>(db)
     }
 
     #[inline(always)]
-    fn written(_: Self::State, storage: &Storage, _: &Archetype) -> u64 {
-        TableFetch::written::<T>(storage)
+    fn written(_: Self::State, db: &Database, _: &Archetype) -> u64 {
+        TableFetch::written::<T>(db)
     }
 
     #[inline(always)]
@@ -373,16 +373,16 @@ unsafe impl<T: TableRow> QueryData for Table<&mut T> {
     }
 
     #[inline(always)]
-    unsafe fn fetch(_: Self::State, storage: &Storage, _: &Archetype) -> Self::Fetch {
-        let fetch = TableFetch::new::<T>(storage);
+    unsafe fn fetch(_: Self::State, db: &Database, _: &Archetype) -> Self::Fetch {
+        let fetch = TableFetch::new::<T>(db);
         // SAFETY: the rows are `T`'s, alive for the call.
-        unsafe { fetch.0.as_ref() }.data().stamp_all(storage.tick);
+        unsafe { fetch.0.as_ref() }.data().stamp_all(db.tick);
         fetch
     }
 
     #[inline(always)]
-    fn written(_: Self::State, storage: &Storage, _: &Archetype) -> u64 {
-        TableFetch::written::<T>(storage)
+    fn written(_: Self::State, db: &Database, _: &Archetype) -> u64 {
+        TableFetch::written::<T>(db)
     }
 
     #[inline(always)]
@@ -399,7 +399,7 @@ pub struct Rel<T>(PhantomData<fn() -> T>);
 
 #[doc(hidden)]
 #[derive(Clone, Copy)]
-pub struct RelFetch(NonNull<Storage>);
+pub struct RelFetch(NonNull<Database>);
 
 // SAFETY: reads `R`'s edges, payloads, and component.
 unsafe impl<R: Relation> QueryData for Rel<&R> {
@@ -415,18 +415,18 @@ unsafe impl<R: Relation> QueryData for Rel<&R> {
     }
 
     #[inline(always)]
-    unsafe fn fetch(_: Self::State, storage: &Storage, _: &Archetype) -> Self::Fetch {
-        RelFetch(NonNull::from(storage))
+    unsafe fn fetch(_: Self::State, db: &Database, _: &Archetype) -> Self::Fetch {
+        RelFetch(NonNull::from(db))
     }
 
     #[inline(always)]
-    fn written(_: Self::State, storage: &Storage, _: &Archetype) -> u64 {
-        storage.relations[R::RELATION.id()].written()
+    fn written(_: Self::State, db: &Database, _: &Archetype) -> u64 {
+        db.relations[R::RELATION.id()].written()
     }
 
     #[inline(always)]
     unsafe fn fetch_row<'a>(fetch: Self::Fetch, _: usize) -> Option<Self::Value<'a>> {
-        // SAFETY: the storage is alive and unchanged for `'a`, and the caller
+        // SAFETY: the db is alive and unchanged for `'a`, and the caller
         // holds read access to `R`.
         Some(unsafe { RelRef::new(fetch.0.as_ref()) })
     }
@@ -450,18 +450,18 @@ unsafe impl<R: Relation> QueryData for Rel<&mut R> {
     }
 
     #[inline(always)]
-    unsafe fn fetch(_: Self::State, storage: &Storage, _: &Archetype) -> Self::Fetch {
-        RelFetch(NonNull::from(storage))
+    unsafe fn fetch(_: Self::State, db: &Database, _: &Archetype) -> Self::Fetch {
+        RelFetch(NonNull::from(db))
     }
 
     #[inline(always)]
-    fn written(_: Self::State, storage: &Storage, _: &Archetype) -> u64 {
-        storage.relations[R::RELATION.id()].written()
+    fn written(_: Self::State, db: &Database, _: &Archetype) -> u64 {
+        db.relations[R::RELATION.id()].written()
     }
 
     #[inline(always)]
     unsafe fn fetch_row<'a>(fetch: Self::Fetch, _: usize) -> Option<Self::Value<'a>> {
-        // SAFETY: the storage is alive and unchanged for `'a`, and the caller
+        // SAFETY: the db is alive and unchanged for `'a`, and the caller
         // holds write access to `R`.
         Some(unsafe { RelMut::new(fetch.0.as_ref()) })
     }
@@ -481,7 +481,7 @@ pub unsafe trait RowAccess {
 
     /// Called once per run, before any `get`.
     #[doc(hidden)]
-    fn begin(storage: &Storage);
+    fn begin(db: &Database);
 
     /// # Safety
     /// As [`RowStore::get_mut`] when `ACCESS` writes, else as
@@ -501,7 +501,7 @@ unsafe impl<S: RowStore> RowAccess for &S {
     const ACCESS: Access = Access::Read(S::TARGET);
 
     #[inline(always)]
-    fn begin(_: &Storage) {}
+    fn begin(_: &Database) {}
 
     #[inline(always)]
     unsafe fn get<'a>(store: S::Store, slot: S::Slot) -> S::Row<'a> {
@@ -518,8 +518,8 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
     const ACCESS: Access = Access::Write(S::TARGET);
 
     #[inline(always)]
-    fn begin(storage: &Storage) {
-        S::stamp(storage);
+    fn begin(db: &Database) {
+        S::stamp(db);
     }
 
     #[inline(always)]
@@ -608,17 +608,17 @@ unsafe impl<A: RowAccess> QueryData for Row<A> {
     }
 
     #[inline(always)]
-    unsafe fn fetch(_: Self::State, storage: &Storage, archetype: &Archetype) -> Self::Fetch {
-        A::begin(storage);
+    unsafe fn fetch(_: Self::State, db: &Database, archetype: &Archetype) -> Self::Fetch {
+        A::begin(db);
         RowFetch {
             ids: NonNull::from(archetype.ids()).cast(),
-            store: A::Store::store(storage),
+            store: A::Store::store(db),
         }
     }
 
     #[inline(always)]
-    fn written(_: Self::State, storage: &Storage, _: &Archetype) -> u64 {
-        A::Store::written(storage)
+    fn written(_: Self::State, db: &Database, _: &Archetype) -> u64 {
+        A::Store::written(db)
     }
 
     #[inline(always)]
@@ -653,18 +653,18 @@ macro_rules! impl_tuple {
             }
 
             #[inline(always)]
-            unsafe fn fetch(state: Self::State, storage: &Storage, archetype: &Archetype) -> Self::Fetch {
+            unsafe fn fetch(state: Self::State, db: &Database, archetype: &Archetype) -> Self::Fetch {
                 #[allow(non_snake_case)]
                 let ($($T,)+) = state;
                 // SAFETY: each member's state was resolved for `archetype`.
-                unsafe { ($($T::fetch($T, storage, archetype),)+) }
+                unsafe { ($($T::fetch($T, db, archetype),)+) }
             }
 
             #[inline(always)]
-            fn written(state: Self::State, storage: &Storage, archetype: &Archetype) -> u64 {
+            fn written(state: Self::State, db: &Database, archetype: &Archetype) -> u64 {
                 #[allow(non_snake_case)]
                 let ($($T,)+) = state;
-                0 $(.max($T::written($T, storage, archetype)))+
+                0 $(.max($T::written($T, db, archetype)))+
             }
 
             #[inline(always)]

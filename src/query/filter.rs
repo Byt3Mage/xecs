@@ -1,8 +1,8 @@
 use std::marker::PhantomData;
 
 use crate::{
+    db::{Archetype, ComponentTuple},
     query::access::Match,
-    storage::{Archetype, ComponentTuple},
 };
 
 /// A condition on an archetype's signature, checked once when the archetype

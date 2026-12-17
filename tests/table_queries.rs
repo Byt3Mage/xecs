@@ -1,8 +1,8 @@
 use std::error::Error;
 
 use xecs::{
-    Database, GetError, Id, Query, QueryGetError, Row, Storage, TableQuery, Tick, With, Without,
-    combine, schema, set,
+    Database, GetError, Id, Query, QueryGetError, Row, TableQuery, Tick, With, Without, combine,
+    schema, set,
 };
 
 schema! {
@@ -31,7 +31,7 @@ fn threat(level: u32, target: Id) -> Threat {
 
 #[test]
 fn rows_join_by_id_and_skip_ids_without_one() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(1.0)?;
     let b = s.insert::<Pos>(2.0)?;
     let c = s.insert::<Moving>((3.0, 0.0))?;
@@ -49,7 +49,7 @@ fn rows_join_by_id_and_skip_ids_without_one() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn optional_rows_keep_ids_without_one() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(1.0)?;
     let b = s.insert::<Pos>(2.0)?;
     s.put(a, threat(7, b))?;
@@ -65,7 +65,7 @@ fn optional_rows_keep_ids_without_one() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn whole_row_and_field_less_tables_join() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(1.0)?;
     let b = s.insert::<Pos>(2.0)?;
     s.put(a, Placed { x: 4.0, y: 5.0 })?;
@@ -83,7 +83,7 @@ fn whole_row_and_field_less_tables_join() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn writable_rows_write_and_stamp_the_table() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(2.0)?;
     let b = s.insert::<Pos>(3.0)?;
     s.put(a, threat(1, b))?;
@@ -104,7 +104,7 @@ fn writable_rows_write_and_stamp_the_table() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn reading_rows_does_not_stamp_the_table() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(2.0)?;
     s.put(a, threat(1, a))?;
     let put = s.table_ticks::<Threat>().latest();
@@ -119,7 +119,7 @@ fn reading_rows_does_not_stamp_the_table() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn getting_an_id_without_a_row_does_not_match() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(1.0)?;
     let b = s.insert::<Pos>(2.0)?;
     s.put(a, threat(4, b))?;
@@ -138,7 +138,7 @@ fn getting_an_id_without_a_row_does_not_match() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn table_queries_walk_rows_in_table_order() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(1.0)?;
     let b = s.insert_empty()?;
     let c = s.insert::<Moving>((3.0, 0.0))?;
@@ -164,7 +164,7 @@ fn table_queries_walk_rows_in_table_order() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn table_queries_filter_by_archetype() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(1.0)?;
     let b = s.insert::<Foe>((2.0, Enemy))?;
     s.put(a, threat(1, b))?;
@@ -182,7 +182,7 @@ fn table_queries_filter_by_archetype() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn table_queries_write_rows_and_components() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Moving>((1.0, 0.0))?;
     let b = s.insert::<Moving>((2.0, 0.0))?;
     let c = s.insert::<Pos>(3.0)?;
@@ -212,7 +212,7 @@ fn table_queries_write_rows_and_components() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn table_queries_stamp_only_visited_archetypes() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(1.0)?;
     let _ = s.insert::<Moving>((2.0, 0.0))?;
     s.put(a, threat(1, a))?;
@@ -230,7 +230,7 @@ fn table_queries_stamp_only_visited_archetypes() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn table_queries_get_by_id() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(1.0)?;
     let b = s.insert::<Vel>(2.0)?;
     let c = s.insert::<Pos>(3.0)?;
@@ -260,7 +260,7 @@ fn table_queries_get_by_id() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn table_queries_see_rows_added_later() -> Result<(), Box<dyn Error>> {
-    let mut s = Storage::new();
+    let mut s = Database::new();
     let a = s.insert::<Pos>(1.0)?;
     let mut q = TableQuery::<&Threat, &Vel>::new(&s);
     let mut n = 0;

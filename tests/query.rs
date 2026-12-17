@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{GetError, Id, QueryGetError, Storage, Table, With, insert, schema};
+use xecs::{Database, GetError, Id, QueryGetError, Table, With, insert, schema};
 
 schema! {
     namespace test::query;
@@ -18,7 +18,7 @@ schema! {
 
 #[test]
 fn each_reads_and_writes_matching_rows() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let a = insert!(ecs, { Pos: 1.0, Vel: 2.0 })?;
     let b = insert!(ecs, { Pos: 3.0, Vel: 4.0, Mass: 9 })?;
     let c = insert!(ecs, { Pos: 5.0 })?;
@@ -41,7 +41,7 @@ fn each_reads_and_writes_matching_rows() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn queries_see_archetypes_created_after_them() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let mut q = ecs.query::<&Pos>();
     let _ = insert!(ecs, { Pos: 1.0 })?;
 
@@ -61,7 +61,7 @@ fn queries_see_archetypes_created_after_them() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn archetype_slices_cover_every_row() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let _ = ecs.insert_n::<4, Pos>(|i, _| i as f32)?;
     let _ = insert!(ecs, { Pos: 10.0, Player })?;
 
@@ -85,7 +85,7 @@ fn archetype_slices_cover_every_row() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn point_gets_fetch_tuples_or_report_why_not() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let a = insert!(ecs, { Pos: 1.0, Vel: 2.0 })?;
     let b = insert!(ecs, { Pos: 3.0 })?;
 
@@ -103,7 +103,7 @@ fn point_gets_fetch_tuples_or_report_why_not() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn cached_gets_use_the_query() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let a = insert!(ecs, { Pos: 1.0, Player })?;
     let b = insert!(ecs, { Pos: 2.0 })?;
 
@@ -118,18 +118,15 @@ fn cached_gets_use_the_query() -> Result<(), Box<dyn Error>> {
     let mut q = ecs.query::<&Pos>();
     assert_eq!(*q.get(&ecs, b)?, 2.0);
 
-    let other = Storage::new();
-    assert!(matches!(
-        q.get(&other, a),
-        Err(QueryGetError::StorageMismatch(_))
-    ));
+    let other = Database::new();
+    assert!(matches!(q.get(&other, a), Err(QueryGetError::Mismatch(_))));
 
     Ok(())
 }
 
 #[test]
 fn table_terms_find_rows_by_id() -> Result<(), Box<dyn Error>> {
-    let mut ecs = Storage::new();
+    let mut ecs = Database::new();
     let a = insert!(ecs, { Pos: 1.0 })?;
     let b = insert!(ecs, { Pos: 2.0 })?;
     let c = insert!(ecs, { Pos: 3.0, Mass: 1 })?;

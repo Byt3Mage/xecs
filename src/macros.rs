@@ -393,7 +393,7 @@ macro_rules! schema {
                     ::core::mem::offset_of!($name, $field),
                     ::core::alloc::Layout::new::<<$ty as $crate::DataType>::Data>(),
                 )),*],
-                storage: $crate::RowStorage::$layout,
+                db: $crate::RowStorage::$layout,
             },
             <$name as $crate::Native>::SHAPE,
             $crate::schema!(@default $df $name),
@@ -691,7 +691,7 @@ macro_rules! schema {
 ///
 /// ```ignore
 /// set!(pub Listing = (Price, Extent));
-/// storage.write::<Listing>(id, (price, extent))?;
+/// db.write::<Listing>(id, (price, extent))?;
 /// ```
 ///
 /// A set naming a component more than once fails to compile.
@@ -744,44 +744,44 @@ macro_rules! __value {
 /// Creates an id holding the listed values, or writes them to an existing
 /// id, adding the components it lacks:
 ///
-/// - `insert!(storage, { Price: 9.5, Discontinued })` creates an id.
-/// - `insert!(storage, id, { Price: 9.5, Discontinued })` writes to `id`.
+/// - `insert!(db, { Price: 9.5, Discontinued })` creates an id.
+/// - `insert!(db, id, { Price: 9.5, Discontinued })` writes to `id`.
 ///
 /// A tag takes no value. Two or more components are written as one set,
 /// declared at the call site.
 #[macro_export]
 macro_rules! insert {
-    ($storage:expr, { $K:ty $(: $value:expr)? $(,)? }) => {
-        $storage.insert::<$K>($crate::__value!($K $(, $value)?))
+    ($db:expr, { $K:ty $(: $value:expr)? $(,)? }) => {
+        $db.insert::<$K>($crate::__value!($K $(, $value)?))
     };
 
-    ($storage:expr, { $($K:ty $(: $value:expr)?),+ $(,)? }) => {{
+    ($db:expr, { $($K:ty $(: $value:expr)?),+ $(,)? }) => {{
         $crate::set!(__XecsSet = ($($K),+));
-        $storage.insert::<__XecsSet>(($($crate::__value!($K $(, $value)?),)+))
+        $db.insert::<__XecsSet>(($($crate::__value!($K $(, $value)?),)+))
     }};
 
-    ($storage:expr, $id:expr, { $K:ty $(: $value:expr)? $(,)? }) => {
-        $storage.write::<$K>($id, $crate::__value!($K $(, $value)?))
+    ($db:expr, $id:expr, { $K:ty $(: $value:expr)? $(,)? }) => {
+        $db.write::<$K>($id, $crate::__value!($K $(, $value)?))
     };
 
-    ($storage:expr, $id:expr, { $($K:ty $(: $value:expr)?),+ $(,)? }) => {{
+    ($db:expr, $id:expr, { $($K:ty $(: $value:expr)?),+ $(,)? }) => {{
         $crate::set!(__XecsSet = ($($K),+));
-        $storage.write::<__XecsSet>($id, ($($crate::__value!($K $(, $value)?),)+))
+        $db.write::<__XecsSet>($id, ($($crate::__value!($K $(, $value)?),)+))
     }};
 }
 
 /// Removes the listed components from an id, ignoring any it lacks:
-/// `remove!(storage, id, { Price, Discontinued })`. Two or more components are
+/// `remove!(db, id, { Price, Discontinued })`. Two or more components are
 /// removed as one set, declared at the call site.
 #[macro_export]
 macro_rules! remove {
-    ($storage:expr, $id:expr, { $K:ty $(,)? }) => {
-        $storage.remove::<$K>($id)
+    ($db:expr, $id:expr, { $K:ty $(,)? }) => {
+        $db.remove::<$K>($id)
     };
 
-    ($storage:expr, $id:expr, { $($K:ty),+ $(,)? }) => {{
+    ($db:expr, $id:expr, { $($K:ty),+ $(,)? }) => {{
         $crate::set!(__XecsSet = ($($K),+));
-        $storage.remove::<__XecsSet>($id)
+        $db.remove::<__XecsSet>($id)
     }};
 }
 

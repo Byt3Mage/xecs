@@ -7,6 +7,11 @@ use std::{
 };
 
 use crate::{
+    db::{
+        Database,
+        component::{Component, ComponentDef, ComponentId, ComponentKey, unassigned},
+        set::RowSource,
+    },
     id::{
         Id, IdMap,
         allocator::{EntryFlags, NotAlive},
@@ -14,11 +19,6 @@ use crate::{
     macros::declare_id,
     memory::{RawBlock, RowLayout, TableData},
     schema::{DataType, DefaultFn, Native, Shape},
-    storage::{
-        Storage,
-        component::{Component, ComponentDef, ComponentId, ComponentKey, unassigned},
-        set::RowSource,
-    },
     utils::KeySlot,
 };
 
@@ -59,7 +59,7 @@ pub struct RelationDesc {
     pub on_target_delete: OnDelete,
 }
 
-/// What storage needs to store a relation.
+/// What the database needs to store a relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelationDef {
     pub desc: RelationDesc,
@@ -190,7 +190,7 @@ unsafe impl<P: DataType> DataType for EdgeOf<P> {
 }
 
 /// A static relation: the slot holding its id, its path, which is its
-/// identity, what storage registers, and what the schema registers.
+/// identity, what the database registers, and what the schema registers.
 #[derive(Debug)]
 pub struct RelationKey {
     slot: &'static KeySlot,
@@ -225,10 +225,10 @@ impl RelationKey {
         }
     }
 
-    /// The relation's id, the same in every storage of the process.
+    /// The relation's id, the same in every db of the process.
     ///
     /// # Panics
-    /// Panics if no storage has been created yet, or the key is not in
+    /// Panics if no db has been created yet, or the key is not in
     /// `RELATION_KEYS`.
     #[inline(always)]
     pub fn id(&self) -> RelationId {
@@ -308,10 +308,8 @@ pub unsafe trait Relation: Component {
 pub enum RelateError {
     #[error(transparent)]
     NotAlive(#[from] NotAlive),
-    #[error("{0} is not a relation of this storage")]
-    Unknown(RelationId),
     #[error("the edge would close a cycle")]
-    Cycle,
+    FormsCycle,
 }
 
 /// The span of one id's list, in records.
@@ -564,7 +562,7 @@ unsafe impl RowSource for EdgeValue {
     }
 }
 
-impl Storage {
+impl Database {
     /// Relates `src` to `tgt` in `rel`, with the payload at `payload`. With
     /// one target per source, `src`'s edge is replaced; with one source per
     /// target, `tgt`'s edge is replaced. Relating an existing edge replaces
@@ -589,7 +587,7 @@ impl Storage {
         if (def.desc.cycles == Cycles::Forbidden)
             && ((src == tgt) || self.reaches(rel, def, tgt, src))
         {
-            return Err(RelateError::Cycle);
+            return Err(RelateError::FormsCycle);
         }
 
         self.relations[rel].stamp(self.tick);
@@ -914,7 +912,7 @@ impl Storage {
 
 /// Relation `R`, read-only.
 pub struct RelRef<'a, R> {
-    storage: &'a Storage,
+    db: &'a Database,
     rel: RelationId,
     marker: PhantomData<fn() -> R>,
 }
@@ -932,9 +930,9 @@ impl<'a, R: Relation> RelRef<'a, R> {
     /// # Safety
     /// Nothing writes `R`'s edges while the result lives.
     #[inline(always)]
-    pub(crate) unsafe fn new(storage: &'a Storage) -> Self {
+    pub(crate) unsafe fn new(db: &'a Database) -> Self {
         Self {
-            storage,
+            db,
             rel: R::RELATION.id(),
             marker: PhantomData,
         }
@@ -944,7 +942,7 @@ impl<'a, R: Relation> RelRef<'a, R> {
     #[inline]
     pub fn edges(&self, id: Id) -> &'a [Edge<R::Payload>] {
         let def = R::DEF;
-        let (first, len) = self.storage.edges_def(self.rel, def, id);
+        let (first, len) = self.db.edges_def(self.rel, def, id);
         // SAFETY: the edges are `Edge<R::Payload>`s, laid out as `R`'s edge
         // shape lays them out, and nothing writes them while `'a` lasts.
         unsafe { std::slice::from_raw_parts(first.cast().as_ptr(), len) }
@@ -953,14 +951,14 @@ impl<'a, R: Relation> RelRef<'a, R> {
     /// The sources of `id`'s incoming edges, in the order they were added.
     #[inline]
     pub fn sources(&self, id: Id) -> &'a [Id] {
-        self.storage.sources(self.rel, id)
+        self.db.sources(self.rel, id)
     }
 
     /// The payload of the edge from `src` to `tgt`.
     #[inline]
     pub fn payload(&self, src: Id, tgt: Id) -> Option<&'a R::Payload> {
         let def = R::DEF;
-        let e = self.storage.find_edge(self.rel, def, src, tgt)?;
+        let e = self.db.find_edge(self.rel, def, src, tgt)?;
         // SAFETY: the edge is an `Edge<R::Payload>`, and nothing writes it
         // while `'a` lasts.
         Some(unsafe { &e.cast::<Edge<R::Payload>>().as_ref().payload })
@@ -976,11 +974,11 @@ impl<'a, R: Relation> RelMut<'a, R> {
     /// # Safety
     /// Nothing else accesses `R`'s edges while the result lives.
     #[inline(always)]
-    pub(crate) unsafe fn new(storage: &'a Storage) -> Self {
-        storage.relations[R::RELATION.id()].stamp(storage.tick);
+    pub(crate) unsafe fn new(db: &'a Database) -> Self {
+        db.relations[R::RELATION.id()].stamp(db.tick);
         Self {
             // SAFETY: forwarded from the caller.
-            inner: unsafe { RelRef::new(storage) },
+            inner: unsafe { RelRef::new(db) },
         }
     }
 
@@ -1006,10 +1004,7 @@ impl<'a, R: Relation> RelMut<'a, R> {
     #[inline]
     pub fn payload_mut(&mut self, src: Id, tgt: Id) -> Option<&mut R::Payload> {
         let def = R::DEF;
-        let e = self
-            .inner
-            .storage
-            .find_edge_mut(self.inner.rel, def, src, tgt)?;
+        let e = self.inner.db.find_edge_mut(self.inner.rel, def, src, tgt)?;
         // SAFETY: the edge is an `Edge<R::Payload>`, nothing else accesses it,
         // and `self` is borrowed uniquely while the payload lives.
         Some(unsafe { &mut e.cast::<Edge<R::Payload>>().as_mut().payload })

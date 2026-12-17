@@ -1,9 +1,9 @@
 use std::ptr::NonNull;
 
 use crate::{
+    db::{Database, TableRow, TableRows},
     id::Id,
     query::access::Target,
-    storage::{Storage, TableRow, TableRows},
 };
 
 /// Rows kept by id outside archetypes, at most one per id, which queries
@@ -12,7 +12,7 @@ use crate::{
 ///
 /// # Safety
 /// - `TARGET` names everything `get` and `get_mut` reach, per row.
-/// - `store` returns a handle valid while the storage is structurally
+/// - `store` returns a handle valid while the db is structurally
 ///   unchanged.
 /// - `find` returns only slots of rows the store holds, the slot of `id`'s
 ///   row, and `for_each` visits each row once with its id and slot.
@@ -33,15 +33,15 @@ pub unsafe trait RowStore: 'static {
     const TARGET: Target;
 
     #[doc(hidden)]
-    fn store(storage: &Storage) -> Self::Store;
+    fn store(db: &Database) -> Self::Store;
 
     /// The latest tick of the store's rows and values.
     #[doc(hidden)]
-    fn written(storage: &Storage) -> u64;
+    fn written(db: &Database) -> u64;
 
-    /// Records a write to the store's values at the storage's tick.
+    /// Records a write to the store's values at the db's tick.
     #[doc(hidden)]
-    fn stamp(storage: &Storage);
+    fn stamp(db: &Database);
 
     /// # Safety
     /// `store` is valid.
@@ -83,21 +83,18 @@ unsafe impl<T: TableRow> RowStore for T {
     const TARGET: Target = Target::TableRows(T::KEY);
 
     #[inline(always)]
-    fn store(storage: &Storage) -> TableStore {
-        TableStore(NonNull::from(&storage.tables[T::KEY.id()].rows))
+    fn store(db: &Database) -> TableStore {
+        TableStore(NonNull::from(&db.tables[T::KEY.id()]))
     }
 
     #[inline(always)]
-    fn written(storage: &Storage) -> u64 {
-        storage.tables[T::KEY.id()].rows.data().latest()
+    fn written(db: &Database) -> u64 {
+        db.tables[T::KEY.id()].data().latest()
     }
 
     #[inline(always)]
-    fn stamp(storage: &Storage) {
-        storage.tables[T::KEY.id()]
-            .rows
-            .data()
-            .stamp_all(storage.tick);
+    fn stamp(db: &Database) {
+        db.tables[T::KEY.id()].data().stamp_all(db.tick);
     }
 
     #[inline(always)]

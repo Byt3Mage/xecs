@@ -1,6 +1,8 @@
 use std::error::Error;
 
-use xecs::{Component, DataType, Database, Native, ShapeKind, Storage, Tag, bind, insert, schema};
+use xecs::{
+    Catalog, Component, DataType, Database, Def, Native, Tag, bind, insert, schema, shape::Kind,
+};
 
 bind! {
     namespace test::schema;
@@ -43,21 +45,18 @@ fn tags_are_their_own_value() {
 
 #[test]
 fn foreign_data_is_stored_directly() -> Result<(), Box<dyn Error>> {
-    let mut storage = Storage::new();
+    let mut db = Database::new();
 
-    let a = insert!(storage, {
+    let a = insert!(db, {
         Health: 10.0,
         Velocity: glam::Vec3::new(1.0, 2.0, 3.0),
         Player,
     })?;
 
-    assert_eq!(
-        *storage.get::<&Velocity>(a)?,
-        glam::Vec3::new(1.0, 2.0, 3.0)
-    );
+    assert_eq!(*db.get::<&Velocity>(a)?, glam::Vec3::new(1.0, 2.0, 3.0));
 
-    storage.get_mut::<&mut Velocity>(a)?.y += 1.0;
-    assert_eq!(storage.get::<&Velocity>(a)?.y, 3.0);
+    db.get_mut::<&mut Velocity>(a)?.y += 1.0;
+    assert_eq!(db.get::<&Velocity>(a)?.y, 3.0);
 
     Ok(())
 }
@@ -107,19 +106,17 @@ fn aliases_are_recorded() {
 
 #[test]
 fn names_and_aliases_resolve() {
-    let db = Database::new();
-    let schema = db.schema();
-    let ward = renamed::Ward::KEY.id();
+    let catalog = Catalog::get();
+    let ward = Def::Component(renamed::Ward::KEY.id());
 
-    assert_eq!(schema.find_component("test::schema::Ward"), Some(ward));
-    assert_eq!(schema.find_component("test::schema::Shield"), Some(ward));
-    assert_eq!(schema.find_component("test::old::Guard"), Some(ward));
-    assert_eq!(schema.component_name(ward), Some("test::schema::Ward"));
+    assert_eq!(catalog.find("test::schema::Ward"), Some(ward));
+    assert_eq!(catalog.find("test::schema::Shield"), Some(ward));
+    assert_eq!(catalog.find("test::old::Guard"), Some(ward));
     assert_eq!(
-        schema.find_component("test::schema::Health"),
-        Some(Health::KEY.id())
+        catalog.find("test::schema::Health"),
+        Some(Def::Component(Health::KEY.id()))
     );
-    assert_eq!(schema.find_component("test::schema::Missing"), None);
+    assert_eq!(catalog.find("test::schema::Missing"), None);
 }
 
 schema! {
@@ -130,19 +127,13 @@ schema! {
 
 #[test]
 fn table_field_aliases_are_recorded() {
-    let mut db = Database::new();
-    let t = db.schema().find_table("test::schema::Ledger").unwrap();
-    let row = db.schema().table_row(t).unwrap();
-    assert_eq!(row, db.schema_mut().shape_of::<Ledger>());
-
-    let shape = db.schema().shape(row).unwrap();
-    let ShapeKind::Struct(fields) = shape.kind() else {
+    let Kind::Struct(fields) = <Ledger as Native>::SHAPE.kind() else {
         panic!("expected a struct shape");
     };
-    let amount = fields.find("total").unwrap();
-    assert_eq!(amount.name(), "amount");
-    assert_eq!(amount.aliases().collect::<Vec<_>>().len(), 2);
-    assert!(fields.find("holder").unwrap().aliases().next().is_none());
+    assert_eq!(fields[0].name, "amount");
+    assert_eq!(fields[0].aliases, ["sum", "total"]);
+    assert_eq!(fields[1].name, "holder");
+    assert!(fields[1].aliases.is_empty());
 }
 
 #[test]

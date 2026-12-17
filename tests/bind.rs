@@ -1,7 +1,7 @@
 use std::mem::offset_of;
 
 use xecs::{
-    DataType, Database, Def, Id, Native, ShapeKind, TYPE_KEYS, bind,
+    Catalog, DataType, Def, Id, Native, TYPE_KEYS, bind,
     shape::{Field, Kind},
 };
 
@@ -111,17 +111,6 @@ fn field_aliases_are_recorded() {
     assert_eq!(f[0].aliases, ["left", "across"]);
     assert!(f[1].aliases.is_empty());
     assert_eq!(fields(Wrapper::SHAPE)[1].aliases, ["second"]);
-
-    let mut db = Database::new();
-    let point = db.schema_mut().shape_of::<Point>();
-    let shape = db.schema().shape(point).unwrap();
-    let ShapeKind::Struct(fields) = shape.kind() else {
-        panic!("expected a struct shape");
-    };
-    assert_eq!(fields.find("across").unwrap().name(), "x");
-    assert_eq!(fields.find("y").unwrap().name(), "y");
-    assert!(fields.find("left").unwrap().answers_to("x"));
-    assert!(fields.find("z").is_none());
 }
 
 #[test]
@@ -140,16 +129,17 @@ fn types_are_registered_by_path() {
         ]
     );
 
-    let mut db = Database::new();
-    let schema = db.schema_mut();
-    let vec3 = schema.shape_of::<Vec3>();
-    let body = schema.shape_of::<Body>();
-    let u32_shape = schema.shape_of::<u32>();
-    let id = schema.shape_of::<Id>();
-    assert_eq!(schema.find("test::bind::Vec3"), Some(Def::Type(vec3)));
-    assert_eq!(schema.find("test::bind::Body"), Some(Def::Type(body)));
-    assert_eq!(schema.find("u32"), Some(Def::Type(u32_shape)));
-    assert_eq!(schema.find("Id"), Some(Def::Type(id)));
-    assert_eq!(schema.find("test::bind"), Some(Def::Namespace));
-    assert_eq!(schema.find("glam::Vec3"), None);
+    let catalog = Catalog::get();
+    assert_eq!(
+        catalog.find("test::bind::Vec3"),
+        Some(Def::Type(<Vec3 as DataType>::SHAPE))
+    );
+    assert_eq!(
+        catalog.find("test::bind::Body"),
+        Some(Def::Type(<Body as Native>::SHAPE))
+    );
+    assert_eq!(catalog.find("u32"), Some(Def::Type(<u32 as Native>::SHAPE)));
+    assert_eq!(catalog.find("Id"), Some(Def::Type(<Id as Native>::SHAPE)));
+    assert_eq!(catalog.find("test::bind"), Some(Def::Namespace));
+    assert_eq!(catalog.find("glam::Vec3"), None);
 }

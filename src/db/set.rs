@@ -1,24 +1,19 @@
-use std::ptr::NonNull;
-
-use ahash::RandomState;
-use hashbrown::HashTable;
-
 use crate::{
-    macros::declare_id,
-    memory::TableData,
-    storage::{
-        component::{
-            Component, ComponentDef, ComponentId, ComponentKey, ComponentRecord, unassigned,
-        },
+    COMPONENT_KEYS,
+    db::{
+        ComponentRecord,
+        component::{Component, ComponentId, ComponentKey, unassigned},
         signature::Signature,
     },
+    macros::declare_id,
+    memory::TableData,
     utils::{IdVec, KeySlot},
 };
 
 declare_id!(SetId, "S");
 
 impl SetId {
-    /// The set holding only the static component `key`. Storage registers
+    /// The set holding only the static component `key`. The database registers
     /// static components first, each with its own set, so the set's id is
     /// the component's.
     #[inline(always)]
@@ -40,10 +35,10 @@ impl SetKey {
         Self { slot, keys }
     }
 
-    /// The set's id, the same in every storage of the process.
+    /// The set's id, the same in every db of the process.
     ///
     /// # Panics
-    /// Panics if no storage has been created yet, or the key is not in
+    /// Panics if no db has been created yet, or the key is not in
     /// `SET_KEYS`.
     #[inline(always)]
     pub fn id(&self) -> SetId {
@@ -70,97 +65,33 @@ impl SetKey {
 #[linkme::distributed_slice]
 pub static SET_KEYS: [&'static SetKey];
 
-/// A list of components is not a set. Nothing was registered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SetError {
-    #[error("a set holds at least one component")]
-    Empty,
-    #[error("{0} is not a component of this storage")]
-    Unknown(ComponentId),
-    #[error("{0} is given more than once")]
-    Repeated(ComponentId),
-    #[error("{0} is a relation's edge column; only relating writes it")]
-    Managed(ComponentId),
-}
-
 /// One registered set.
 pub(crate) struct SetRecord {
-    /// The components, in field order. The set's identity.
-    pub(crate) list: Box<[ComponentId]>,
     /// The components, sorted.
     pub(crate) sig: Signature,
     /// `(component, field)` of each component with a column, sorted by
     /// component, where `field` counts the components with a column in
     /// field order.
     pub(crate) sized: Box<[(ComponentId, u32)]>,
-    /// Some component is a relation's edge column.
-    pub(crate) managed: bool,
 }
 
-/// The sets of one storage.
+/// The sets of one db.
 pub(crate) struct Sets {
     records: IdVec<SetId, SetRecord>,
-    /// Every set, found by its list. Of two sets with one list, the first.
-    /// Each entry is hashed from its list with `hasher`.
-    by_list: HashTable<SetId>,
-    hasher: RandomState,
 }
 
 impl Sets {
-    pub(crate) fn new() -> Self {
-        Self {
-            records: IdVec::default(),
-            by_list: HashTable::new(),
-            hasher: RandomState::new(),
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn get(&self, id: SetId) -> Option<&SetRecord> {
-        self.records.get(id)
-    }
-
-    /// The first set whose list is `list`.
-    pub(crate) fn find(&self, list: &[ComponentId]) -> Option<SetId> {
-        let records = &self.records;
-        self.by_list
-            .find(self.hasher.hash_one(list), |&s| *records[s].list == *list)
-            .copied()
-    }
-
-    /// Adds the set of `list`, distinct components defined by `def`. Returns
-    /// `None` when the id space is full.
-    pub(crate) fn push(
-        &mut self,
-        list: &[ComponentId],
-        def: impl Fn(ComponentId) -> ComponentDef,
-    ) -> Option<SetId> {
-        let mut sized: Box<[(ComponentId, u32)]> = list
+    pub(crate) fn new(components: &IdVec<ComponentId, ComponentRecord>) -> Self {
+        let singles = COMPONENT_KEYS
             .iter()
-            .copied()
-            .filter(|&c| def(c).layout().size() != 0)
-            .zip(0..)
-            .collect();
-        sized.sort_unstable_by_key(|&(c, _)| c);
-
-        let hash = self.hasher.hash_one(list);
-        let id = self.records.push(SetRecord {
-            list: list.into(),
-            sig: Signature::from(list),
-            sized,
-            managed: list.iter().any(|&c| def(c).is_managed()),
-        })?;
-
-        let (records, hasher) = (&self.records, &self.hasher);
-        if self
-            .by_list
-            .find(hash, |&s| *records[s].list == *list)
-            .is_none()
-        {
-            self.by_list
-                .insert_unique(hash, id, |&s| hasher.hash_one(&*records[s].list));
+            .map(|key| SetRecord::new(&[key.id()], components));
+        let declared = SET_KEYS.iter().map(|key| {
+            let list: Vec<ComponentId> = key.keys().iter().map(|k| k.id()).collect();
+            SetRecord::new(&list, components)
+        });
+        Self {
+            records: singles.chain(declared).collect(),
         }
-        Some(id)
     }
 }
 
@@ -173,25 +104,22 @@ impl std::ops::Index<SetId> for Sets {
     }
 }
 
-/// Checks that `list` holds distinct registered components, none of them a
-/// relation's edge column, and at least one.
-pub(crate) fn check_list(
-    list: &[ComponentId],
-    components: &IdVec<ComponentId, ComponentRecord>,
-) -> Result<(), SetError> {
-    if list.is_empty() {
-        return Err(SetError::Empty);
-    }
-    for (i, &c) in list.iter().enumerate() {
-        let record = components.get(c).ok_or(SetError::Unknown(c))?;
-        if record.def.is_managed() {
-            return Err(SetError::Managed(c));
-        }
-        if list[..i].contains(&c) {
-            return Err(SetError::Repeated(c));
+impl SetRecord {
+    /// The record of the set of `list`, distinct registered components.
+    fn new(list: &[ComponentId], components: &IdVec<ComponentId, ComponentRecord>) -> Self {
+        let mut sized: Box<[(ComponentId, u32)]> = list
+            .iter()
+            .copied()
+            .filter(|&c| components[c].def.layout().size() != 0)
+            .zip(0..)
+            .collect();
+        sized.sort_unstable_by_key(|&(c, _)| c);
+
+        Self {
+            sig: Signature::from(list),
+            sized,
         }
     }
-    Ok(())
 }
 
 /// Values written to one row as one set.
@@ -213,25 +141,6 @@ pub(crate) unsafe trait RowSource {
 unsafe impl RowSource for () {
     #[inline(always)]
     unsafe fn write(self, _: &mut TableData, _: &[u32], _: u32) {}
-}
-
-/// One pointer per component of a set with a column, in field order, each
-/// to a valid value of its component.
-#[derive(Clone, Copy)]
-pub(crate) struct RawValues<'a>(pub(crate) &'a [NonNull<u8>]);
-
-// SAFETY: each value is valid for its component, as `RawValues` requires,
-// and is copied whole into its column.
-unsafe impl RowSource for RawValues<'_> {
-    #[inline]
-    unsafe fn write(self, data: &mut TableData, writes: &[u32], row: u32) {
-        for (&col, &src) in writes.iter().zip(self.0) {
-            let column = data.column(col);
-            // SAFETY: `src` holds one value of the column's component, and
-            // `row` is within capacity.
-            unsafe { src.copy_to_nonoverlapping(column.row(row), column.layout.size()) };
-        }
-    }
 }
 
 /// Components named by their marker types, in order.

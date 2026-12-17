@@ -1,5 +1,5 @@
 use crate::{
-    storage::{ComponentKey, RelationKey, TableKey},
+    db::{ComponentKey, RelationKey, TableKey},
     utils::str_eq,
 };
 
@@ -12,7 +12,7 @@ pub enum Access {
     All(&'static [Access]),
 }
 
-/// Storage a term accesses.
+/// The data a term accesses.
 #[derive(Clone, Copy)]
 pub enum Target {
     /// A component of each matched row.

@@ -1,15 +1,14 @@
 use std::{
     alloc::Layout,
     ops::{Deref, DerefMut, Index, IndexMut},
-    ptr::NonNull,
 };
 
 use crate::{
+    db::{Tick, component::unassigned},
     id::{Id, IdMap},
     macros::declare_id,
     memory::{Column, RowLayout, TableData},
     schema::{DefaultFn, Shape},
-    storage::{Tick, component::unassigned},
     utils::KeySlot,
 };
 
@@ -64,7 +63,7 @@ impl FieldDef {
     }
 }
 
-/// What storage needs to store a table.
+/// What db needs to store a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableDef<'a> {
     /// The layout of one row.
@@ -72,12 +71,12 @@ pub struct TableDef<'a> {
     /// The fields of a row, in order. A table without fields records only
     /// which ids it holds.
     pub fields: &'a [FieldDef],
-    pub storage: RowStorage,
+    pub db: RowStorage,
 }
 
 /// A table definition is not valid. `usize` values are field indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum TableDefError {
+pub(crate) enum TableDefError {
     #[error("field {0} is zero-sized")]
     ZeroSized(usize),
     #[error("field {0} lies outside the row")]
@@ -94,7 +93,7 @@ impl TableDef<'_> {
     /// Checks that every field has a size, lies within the row, is aligned
     /// for its layout and no more strictly than the row, and overlaps no
     /// other field.
-    pub const fn check(&self) -> Result<(), TableDefError> {
+    pub(crate) const fn check(&self) -> Result<(), TableDefError> {
         let mut i = 0;
         while i < self.fields.len() {
             let f = self.fields[i];
@@ -129,7 +128,7 @@ impl TableDef<'_> {
 }
 
 /// A static table: the slot holding its id, its path, which is its
-/// identity, what storage registers, and what the schema registers.
+/// identity, what db registers, and what the schema registers.
 #[derive(Debug)]
 pub struct TableKey {
     slot: &'static KeySlot,
@@ -168,10 +167,10 @@ impl TableKey {
         }
     }
 
-    /// The table's id, the same in every storage of the process.
+    /// The table's id, the same in every db of the process.
     ///
     /// # Panics
-    /// Panics if no storage has been created yet, or the key is not in
+    /// Panics if no db has been created yet, or the key is not in
     /// `TABLE_KEYS`.
     #[inline(always)]
     pub fn id(&self) -> TableId {
@@ -346,46 +345,6 @@ impl<'a> RowIndex<'a> {
     }
 }
 
-/// One registered table.
-pub(crate) struct TableRecord {
-    row: Layout,
-    fields: Box<[FieldDef]>,
-    storage: RowStorage,
-    pub(crate) rows: TableRows,
-}
-
-impl TableRecord {
-    /// The record of a table defined by `def`, which is valid.
-    pub(crate) fn new(def: TableDef<'_>) -> Self {
-        Self {
-            row: def.row,
-            fields: def.fields.into(),
-            storage: def.storage,
-            rows: TableRows::new(def),
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn def(&self) -> TableDef<'_> {
-        TableDef {
-            row: self.row,
-            fields: &self.fields,
-            storage: self.storage,
-        }
-    }
-
-    /// The table's definition and its rows, writable.
-    #[inline(always)]
-    pub(crate) fn split_mut(&mut self) -> (TableDef<'_>, &mut TableRows) {
-        let def = TableDef {
-            row: self.row,
-            fields: &self.fields,
-            storage: self.storage,
-        };
-        (def, &mut self.rows)
-    }
-}
-
 /// The rows of one table, at most one per id.
 pub(crate) struct TableRows {
     data: TableData,
@@ -394,8 +353,8 @@ pub(crate) struct TableRows {
 
 impl TableRows {
     /// No rows, stored as `def` describes.
-    fn new(def: TableDef<'_>) -> Self {
-        let columns: Box<[Column]> = match def.storage {
+    pub(crate) fn new(def: TableDef<'_>) -> Self {
+        let columns: Box<[Column]> = match def.db {
             RowStorage::Columns => def
                 .fields
                 .iter()
@@ -469,7 +428,7 @@ impl TableRows {
 
         self.data.stamp_all(tick);
 
-        match def.storage {
+        match def.db {
             RowStorage::Rows => {
                 if def.row.size() != 0 {
                     // SAFETY: column 0 stores whole rows, and `row` is within
@@ -508,7 +467,7 @@ impl TableRows {
             return false;
         };
 
-        match def.storage {
+        match def.db {
             RowStorage::Rows => {
                 if def.row.size() != 0 {
                     // SAFETY: column 0 stores whole rows, and `row` is a row
@@ -529,34 +488,6 @@ impl TableRows {
                     }
                 }
             }
-        }
-        true
-    }
-
-    /// Calls `f` with each field's offset within a row and where `id`'s
-    /// value of it lies. Returns whether the table holds a row for `id`.
-    ///
-    /// `def` is the table's definition.
-    pub(crate) fn fields_of(
-        &self,
-        def: TableDef<'_>,
-        id: Id,
-        mut f: impl FnMut(usize, NonNull<u8>),
-    ) -> bool {
-        let Some(row) = self.index.get(id) else {
-            return false;
-        };
-
-        for (i, field) in def.fields.iter().enumerate() {
-            // SAFETY: `row` is a row of the table, and the field lies at its
-            // offset within a whole stored row, or alone in its column.
-            let value = unsafe {
-                match def.storage {
-                    RowStorage::Rows => self.data.column(0).row(row).add(field.offset),
-                    RowStorage::Columns => self.data.column(i as u32).row(row),
-                }
-            };
-            f(field.offset, value);
         }
         true
     }
