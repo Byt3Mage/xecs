@@ -12,7 +12,7 @@ use crate::{
 ///
 /// # Safety
 /// - `TARGET` names everything `get` and `get_mut` reach, per row.
-/// - `store` returns a handle valid while the db is structurally
+/// - `store` returns a handle valid while the database is structurally
 ///   unchanged.
 /// - `find` returns only slots of rows the store holds, the slot of `id`'s
 ///   row, and `for_each` visits each row once with its id and slot.
@@ -39,7 +39,7 @@ pub unsafe trait RowStore: 'static {
     #[doc(hidden)]
     fn written(db: &Database) -> u64;
 
-    /// Records a write to the store's values at the db's tick.
+    /// Records a write to the store's values at the database's tick.
     #[doc(hidden)]
     fn stamp(db: &Database);
 

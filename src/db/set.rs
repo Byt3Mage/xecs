@@ -35,10 +35,10 @@ impl SetKey {
         Self { slot, keys }
     }
 
-    /// The set's id, the same in every db of the process.
+    /// The set's id, the same in every database of the process.
     ///
     /// # Panics
-    /// Panics if no db has been created yet, or the key is not in
+    /// Panics if no database has been created yet, or the key is not in
     /// `SET_KEYS`.
     #[inline(always)]
     pub fn id(&self) -> SetId {
@@ -75,12 +75,14 @@ pub(crate) struct SetRecord {
     pub(crate) sized: Box<[(ComponentId, u32)]>,
 }
 
-/// The sets of one db.
+/// The sets of one database.
 pub(crate) struct Sets {
     records: IdVec<SetId, SetRecord>,
 }
 
 impl Sets {
+    /// The set of each static component alone, in component order, then
+    /// every static set, in slice order. Each set's id is its position.
     pub(crate) fn new(components: &IdVec<ComponentId, ComponentRecord>) -> Self {
         let singles = COMPONENT_KEYS
             .iter()

@@ -63,7 +63,7 @@ impl FieldDef {
     }
 }
 
-/// What db needs to store a table.
+/// What the database needs to store a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableDef<'a> {
     /// The layout of one row.
@@ -128,7 +128,7 @@ impl TableDef<'_> {
 }
 
 /// A static table: the slot holding its id, its path, which is its
-/// identity, what db registers, and what the schema registers.
+/// identity, what the database registers, and what the schema registers.
 #[derive(Debug)]
 pub struct TableKey {
     slot: &'static KeySlot,
@@ -167,10 +167,10 @@ impl TableKey {
         }
     }
 
-    /// The table's id, the same in every db of the process.
+    /// The table's id, the same in every database of the process.
     ///
     /// # Panics
-    /// Panics if no db has been created yet, or the key is not in
+    /// Panics if no database has been created yet, or the key is not in
     /// `TABLE_KEYS`.
     #[inline(always)]
     pub fn id(&self) -> TableId {

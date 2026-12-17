@@ -283,7 +283,7 @@ fn edge_payload_writes_stamp_the_edge_column() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-#[should_panic(expected = "past the db's tick")]
+#[should_panic(expected = "past the database's tick")]
 fn a_since_from_another_database_past_this_ones_tick_panics() {
     let s = Database::new();
     let mut other = Database::new();

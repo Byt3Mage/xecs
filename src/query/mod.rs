@@ -50,9 +50,9 @@ pub enum QueryGetError {
     GetFailed(#[from] GetError),
 }
 
-/// A query was run against a db other than the one it was created for.
+/// A query was run against a database other than the one it was created for.
 #[derive(Debug, thiserror::Error)]
-#[error("db mismatch: expected {expected}, got {received}")]
+#[error("database mismatch: expected {expected}, got {received}")]
 pub struct DatabaseMismatch {
     pub expected: u32,
     pub received: u32,
@@ -151,8 +151,8 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     /// The caller holds the access `D` reports for `'w`.
     ///
     /// # Panics
-    /// Panics if `since` is past the db's tick, so it was not handed out
-    /// by this db.
+    /// Panics if `since` is past the database's tick, so it was not handed out
+    /// by this database.
     unsafe fn run_archetypes<'w>(
         &self,
         db: &'w Database,
@@ -163,7 +163,7 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     {
         assert!(
             since <= db.tick(),
-            "`since` is past the db's tick, so another db handed it out"
+            "`since` is past the database's tick, so another database handed it out"
         );
 
         let Tick(since) = since;
@@ -292,7 +292,7 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
     /// `since`.
     ///
     /// # Panics
-    /// Panics if `since` is past the db's tick.
+    /// Panics if `since` is past the database's tick.
     pub fn read_archetype_since<'w>(
         &mut self,
         db: &'w Database,

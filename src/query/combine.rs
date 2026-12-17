@@ -208,7 +208,7 @@ impl<'w, D: QueryData, F: QueryFilter> QueryHandle<'w, D, F> {
     /// Calls `f` with the item of every matched row. Each item lives for
     /// one call.
     pub fn each(&mut self, f: impl for<'r> FnMut(D::Value<'r>)) {
-        // SAFETY: the query and the db outlive `'w`, the query was
+        // SAFETY: the query and the database outlive `'w`, the query was
         // updated, the run holds its access, and `self` is borrowed uniquely
         // while each item lives.
         unsafe { self.query.run(self.db, f) };
@@ -250,7 +250,7 @@ impl<'w, A: RowAccess, D: QueryData, F: QueryFilter> TableQueryHandle<'w, A, D, 
     /// Calls `f` with the row and item of every row whose id matches. Each
     /// item lives for one call.
     pub fn each(&mut self, f: impl for<'r> FnMut((A::Value<'r>, D::Value<'r>))) {
-        // SAFETY: the query and the db outlive `'w`, the query was
+        // SAFETY: the query and the database outlive `'w`, the query was
         // updated, the run holds its access, and `self` is borrowed uniquely
         // while each item lives.
         unsafe { self.query.run(self.db, f) };

@@ -98,10 +98,10 @@ impl ComponentKey {
         }
     }
 
-    /// The component's id, the same in every db of the process.
+    /// The component's id, the same in every database of the process.
     ///
     /// # Panics
-    /// Panics if no db has been created yet, or the key is not in
+    /// Panics if no database has been created yet, or the key is not in
     /// `COMPONENT_KEYS`.
     #[inline(always)]
     pub fn id(&self) -> ComponentId {
@@ -178,7 +178,7 @@ impl ComponentKey {
 #[cold]
 #[inline(never)]
 pub(crate) fn unassigned(kind: &str, path: &str) -> ! {
-    panic!("static {kind} `{path}` has no id: no db exists yet, or its key is not registered")
+    panic!("static {kind} `{path}` has no id: no database exists yet, or its key is not registered")
 }
 
 /// Every static component. A component's id is its position.

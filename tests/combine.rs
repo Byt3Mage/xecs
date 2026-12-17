@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{GetError, Id, Rel, Database, With, Without, combine, insert, release, schema};
+use xecs::{Database, GetError, Id, Rel, With, Without, combine, insert, release, schema};
 
 schema! {
     namespace test::combine;

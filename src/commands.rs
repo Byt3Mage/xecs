@@ -5,7 +5,7 @@ use crate::{
     id::{Id, allocator::IdsExhausted},
 };
 
-/// Applies one command to a db: the id it acts on and its payload, read
+/// Applies one command to a database: the id it acts on and its payload, read
 /// unaligned. Returns whether the command did anything.
 type ApplyFn = unsafe fn(&mut Database, Id, *const u8) -> bool;
 
@@ -98,7 +98,7 @@ impl CommandBuffer {
 }
 
 /// Records commands into a [`CommandBuffer`]. An id it creates is reserved
-/// from the `db`, and becomes live, with no components, when ids are next
+/// from the `Database`, and becomes live, with no components, when ids are next
 /// created or deleted there: when the buffer is applied, at the latest.
 pub struct Commands<'a> {
     db: &'a Database,

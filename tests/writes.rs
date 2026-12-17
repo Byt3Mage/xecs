@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{Id, SliceData, Database, insert, remove, schema, set};
+use xecs::{Database, Id, SliceData, insert, remove, schema, set};
 
 schema! {
     namespace test::write;

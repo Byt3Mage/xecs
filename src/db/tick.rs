@@ -1,8 +1,8 @@
-/// A point in a db's history of writes. Every write is stamped with the
-/// db's current tick, and a reader keeps the tick it last read at.
+/// A point in a database's history of writes. Every write is stamped with the
+/// database's current tick, and a reader keeps the tick it last read at.
 ///
 /// Ticks come only from a database, so a reader's tick is always one its
-/// db handed out, or [`Tick::ZERO`].
+/// database handed out, or [`Tick::ZERO`].
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Tick(pub(crate) u64);
 

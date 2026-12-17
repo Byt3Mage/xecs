@@ -225,10 +225,10 @@ impl RelationKey {
         }
     }
 
-    /// The relation's id, the same in every db of the process.
+    /// The relation's id, the same in every database of the process.
     ///
     /// # Panics
-    /// Panics if no db has been created yet, or the key is not in
+    /// Panics if no database has been created yet, or the key is not in
     /// `RELATION_KEYS`.
     #[inline(always)]
     pub fn id(&self) -> RelationId {

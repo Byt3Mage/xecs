@@ -67,7 +67,7 @@ struct Scratch {
 
 /// Records, their components, and the relations and tables holding them.
 pub struct Database {
-    /// Distinguishes this db from every other in the process.
+    /// Distinguishes this database from every other in the process.
     id: u32,
     pub(crate) ids: IdAllocator,
     pub(crate) sets: Sets,
@@ -115,7 +115,7 @@ pub(crate) fn assign_static_ids() {
 }
 
 impl Database {
-    /// An empty db holding every static definition.
+    /// An empty database holding every static definition.
     pub fn new() -> Self {
         static NEXT_ID: AtomicU32 = AtomicU32::new(0);
         Catalog::get();
@@ -151,7 +151,7 @@ impl Database {
         }
     }
 
-    /// Distinguishes this db from every other in the process.
+    /// Distinguishes this database from every other in the process.
     #[inline(always)]
     pub fn db_id(&self) -> u32 {
         self.id
@@ -197,7 +197,7 @@ impl Database {
     /// the row lacks.
     ///
     /// # Safety
-    /// - `r` is live, and `set` is a set of this db.
+    /// - `r` is live, and `set` is a set of this database.
     /// - `values` writes the components of `set` with a column, in field
     ///   order.
     #[inline(always)]
@@ -219,7 +219,7 @@ impl Database {
     /// Removes the components of `set` from the row at `r`, ignoring any it
     /// lacks.
     ///
-    /// `r` is live, and `set` is a set of this db.
+    /// `r` is live, and `set` is a set of this database.
     #[inline(always)]
     pub(crate) fn remove_at(&mut self, r: IdRecord, set: SetId) {
         let Self {
@@ -239,7 +239,7 @@ impl Database {
     /// Creates one id holding `values` as `set`.
     ///
     /// # Safety
-    /// `set` is a set of this db, and `values` writes its components
+    /// `set` is a set of this database, and `values` writes its components
     /// with a column, in field order.
     #[inline]
     pub(crate) unsafe fn create(
@@ -281,7 +281,7 @@ impl Database {
     /// created unless every id can be allocated.
     ///
     /// # Safety
-    /// `set` is a set of this db, and every value `f` returns writes
+    /// `set` is a set of this database, and every value `f` returns writes
     /// its components with a column, in field order.
     #[inline]
     unsafe fn create_many<V: RowSource>(
@@ -345,7 +345,7 @@ impl Database {
     /// Creates the row of the taken `id`, holding `values` as `set`.
     ///
     /// # Safety
-    /// `set` is a set of this db, and `values` writes its components
+    /// `set` is a set of this database, and `values` writes its components
     /// with a column, in field order.
     #[inline]
     unsafe fn place(&mut self, id: Id, set: SetId, values: impl RowSource) {
@@ -681,7 +681,7 @@ impl Database {
     }
 }
 
-/// Ids reserved by [`db::reserve`], each in a slot, whose records are
+/// Ids reserved by [`Database::reserve`], each in a slot, whose records are
 /// created by filling the slots. A record is live once its slot is filled.
 /// Slots left unfilled when this is dropped become records with no
 /// components.
@@ -775,7 +775,7 @@ impl<const N: usize> Drop for Reserved<'_, N> {
     }
 }
 
-// db can be shared and moved across threads.
+// `Database` can be shared and moved across threads.
 const _: () = {
     const fn shared_across_threads<T: Send + Sync>() {}
     shared_across_threads::<Database>();

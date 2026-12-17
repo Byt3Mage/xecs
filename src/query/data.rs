@@ -48,7 +48,7 @@ pub unsafe trait QueryData {
     ///
     /// # Safety
     /// - `fetch` was built for an archetype that is unchanged and has more than
-    ///   `row` rows, in a db that is structurally unchanged.
+    ///   `row` rows, in a database that is structurally unchanged.
     /// - The caller holds the access `ACCESS` reports for `'a`.
     unsafe fn fetch_row<'a>(fetch: Self::Fetch, row: usize) -> Option<Self::Value<'a>>;
 }
@@ -426,7 +426,7 @@ unsafe impl<R: Relation> QueryData for Rel<&R> {
 
     #[inline(always)]
     unsafe fn fetch_row<'a>(fetch: Self::Fetch, _: usize) -> Option<Self::Value<'a>> {
-        // SAFETY: the db is alive and unchanged for `'a`, and the caller
+        // SAFETY: the database is alive and unchanged for `'a`, and the caller
         // holds read access to `R`.
         Some(unsafe { RelRef::new(fetch.0.as_ref()) })
     }
@@ -461,7 +461,7 @@ unsafe impl<R: Relation> QueryData for Rel<&mut R> {
 
     #[inline(always)]
     unsafe fn fetch_row<'a>(fetch: Self::Fetch, _: usize) -> Option<Self::Value<'a>> {
-        // SAFETY: the db is alive and unchanged for `'a`, and the caller
+        // SAFETY: the database is alive and unchanged for `'a`, and the caller
         // holds write access to `R`.
         Some(unsafe { RelMut::new(fetch.0.as_ref()) })
     }

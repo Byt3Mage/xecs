@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use xecs::{CommandBuffer, Id, Database, insert, remove, schema};
+use xecs::{CommandBuffer, Database, Id, insert, remove, schema};
 
 schema! {
     namespace test::commands;
