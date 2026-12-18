@@ -11,7 +11,7 @@ pub use text::{Str, StrError};
 /// A Rust type standing for a data type: the values it describes, and their
 /// shape. Every `Native` type stands for itself. A type that cannot
 /// implement `Native`, such as one from another crate, stands behind a local
-/// handle declared with [`bind!`](crate::bind).
+/// handle bound by a `type` item in [`schema!`](crate::schema).
 ///
 /// # Safety
 /// `SHAPE` describes `Data` under the obligations of [`Native::SHAPE`].
@@ -26,8 +26,8 @@ unsafe impl<T: Native> DataType for T {
     const SHAPE: &'static Shape = T::SHAPE;
 }
 
-/// A data type registered under a path, declared with `bind!` or
-/// `#[native(path = ...)]`.
+/// A data type registered under a path, bound by a `type` item in
+/// [`schema!`](crate::schema) or declared with `#[native(path = ...)]`.
 #[derive(Debug)]
 pub struct TypeKey {
     path: &'static str,

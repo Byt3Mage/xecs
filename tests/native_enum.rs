@@ -172,9 +172,9 @@ fn generic_enum_offsets_point_at_the_fields() {
     assert_eq!(read::<_, u64>(&value, &vs[1].fields[0]), 0xDEAD_BEEF);
 }
 
-xecs::bind! {
+xecs::schema! {
     namespace test::native_enum;
-    Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
+    type Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
 }
 
 #[derive(Clone, Copy, Native)]

@@ -1,586 +1,1237 @@
+use std::fmt::Write;
+
 use xecs_blueprint::{
-    Arity, Cycles, DeclKind, Entry, Flat, FlatTemplate, Lit, Member, OnDelete, TypeArg, TypeExpr,
-    expand, expand_template, parse,
+    Entry, Piece, Program, Source, Type, TypeArg, TypeId, Unit, Value, ValueId, compile,
 };
 
-fn flat(src: &str) -> Flat {
-    let file = parse(src).unwrap_or_else(|e| panic!("{}", e.render(src)));
-    expand(&file).unwrap_or_else(|e| panic!("{}", e.render(src)))
+fn src<'a>(text: &'a str) -> Source<'a> {
+    Source {
+        name: "main.bp",
+        module: "",
+        text,
+    }
 }
 
-/// The file's only template, expanded.
-fn template(src: &str) -> FlatTemplate {
-    let file = parse(src).unwrap_or_else(|e| panic!("{}", e.render(src)));
-    expand_template(&file.templates[0]).unwrap_or_else(|e| panic!("{}", e.render(src)))
+fn ok(text: &str) -> Program {
+    match compile(src(text), &[]) {
+        Ok(program) => program,
+        Err(e) => panic!("{}", e.render(&[src(text)])),
+    }
 }
 
-/// The error of expanding `src`'s entities, then its templates.
-fn error(src: &str) -> String {
-    let expanded = parse(src).and_then(|f| {
-        expand(&f)?;
-        f.templates
+fn err(text: &str) -> String {
+    match compile(src(text), &[]) {
+        Ok(_) => panic!("compiled, expected an error"),
+        Err(e) => e.render(&[src(text)]),
+    }
+}
+
+fn value(p: &Program, v: ValueId) -> String {
+    let join = |items: &[ValueId]| {
+        items
             .iter()
-            .try_for_each(|t| expand_template(t).map(drop))
-    });
-    match expanded {
-        Ok(()) => panic!("expected an error"),
-        Err(e) => e.render(src),
+            .map(|&i| value(p, i))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let fields = |fields: &[(xecs_blueprint::Symbol, ValueId)]| {
+        fields
+            .iter()
+            .map(|&(n, v)| format!("{}: {}", p.name(n), value(p, v)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match p.value(v) {
+        Value::Int(s) | Value::Float(s) => p.str(s).to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Str(s) => format!("{:?}", p.str(s)),
+        Value::Struct(s) => format!("{{{}}}", fields(p.fields(s))),
+        Value::Array(s) => format!("[{}]", join(p.items(s))),
+        Value::Path(path) => p.path_text(path),
+        Value::Tuple(path, s) => format!("{}({})", p.path_text(path), join(p.items(s))),
+        Value::Named(path, s) => format!("{}{{{}}}", p.path_text(path), fields(p.fields(s))),
+        Value::Record(r) => format!("#{r}"),
+        Value::Param(i) => format!("${i}"),
+        Value::Neg(a) => format!("-({})", value(p, a)),
+        Value::Bin(op, a, b) => format!("({} {op:?} {})", value(p, a), value(p, b)),
+        Value::Cast(a, ty) => format!("({} as {})", value(p, a), ty.name()),
+        Value::Format(s) => {
+            let mut out = String::from("f\"");
+            for piece in p.pieces(s) {
+                match *piece {
+                    Piece::Text(t) => out.push_str(p.str(t)),
+                    Piece::Hole { value: v, spec } => {
+                        write!(out, "{{{}:{}}}", value(p, v), p.str(spec)).unwrap()
+                    }
+                }
+            }
+            out.push('"');
+            out
+        }
     }
 }
 
-/// The entity named `name`.
-fn named<'f>(flat: &'f Flat, name: &str) -> (u32, &'f [Entry]) {
-    let i = flat
-        .entities
-        .iter()
-        .position(|e| e.name.as_deref() == Some(name))
-        .unwrap_or_else(|| panic!("no entity `{name}`"));
-    (i as u32, &flat.entities[i].entries)
-}
-
-/// `(path, value)` of each value entry.
-fn values(entries: &[Entry]) -> Vec<(String, Option<Lit>)> {
-    entries
-        .iter()
-        .filter_map(|e| match e {
-            Entry::Value { path, value, .. } => Some((path.to_string(), value.clone())),
-            Entry::Edge { .. } | Entry::Spread { .. } => None,
-        })
-        .collect()
-}
-
-/// `(relation, target, payload)` of each edge entry.
-fn edges(entries: &[Entry]) -> Vec<(String, Lit, Option<Lit>)> {
-    entries
-        .iter()
-        .filter_map(|e| match e {
-            Entry::Edge {
-                rel,
-                target,
-                payload,
-                ..
-            } => Some((rel.to_string(), target.clone(), payload.clone())),
-            Entry::Value { .. } | Entry::Spread { .. } => None,
-        })
-        .collect()
-}
-
-fn ident(name: &str, entity: Option<u32>) -> Lit {
-    Lit::Ident {
-        name: name.into(),
-        entity,
+fn ty(p: &Program, t: TypeId) -> String {
+    match p.ty(t) {
+        Type::Path(path, args) => {
+            let args: Vec<String> = p
+                .type_args(args)
+                .iter()
+                .map(|a| match *a {
+                    TypeArg::Type(t) => ty(p, t),
+                    TypeArg::Int(n) => n.to_string(),
+                })
+                .collect();
+            if args.is_empty() {
+                p.path_text(path)
+            } else {
+                format!("{}<{}>", p.path_text(path), args.join(", "))
+            }
+        }
+        Type::Array(t, n) => format!("[{}; {n}]", ty(p, t)),
+        Type::Tuple(list) => {
+            let list: Vec<String> = p.type_list(list).iter().map(|&t| ty(p, t)).collect();
+            format!("({})", list.join(", "))
+        }
     }
 }
 
-#[test]
-fn declarations() {
-    let file = parse(
-        r#"
-        namespace game::combat;
-        use game::math::Vec3;
-
-        #[alias(game::Hp)]
-        pub component Health: f32;
-        component Frozen;
-        component Name: Str<24>;
-        component Target: Opt<Id>;
-        component Path: [Vec3; 4];
-        component Mood: enum { Calm, Angry { level: u8 } };
-        component Velocity: struct { x: f32, y: f32 };
-
-        relation Follows { targets: one, cycles: forbidden };
-        relation Commands {
-            targets: many,
-            sources: one,
-            on_target_delete: delete,
-            payload: u32,
+/// One line per record: `#id name ^parent: entries`.
+fn dump_unit(p: &Program, unit: &Unit) -> String {
+    let mut out = String::new();
+    for (id, record) in unit.records.iter().enumerate() {
+        write!(out, "#{id}").unwrap();
+        if let Some(name) = record.name {
+            write!(out, " {}", p.name(name.symbol)).unwrap();
+            if let Some(i) = name.index {
+                write!(out, "[{i}]").unwrap();
+            }
         }
-        relation Near;
-
-        #[rows]
-        #[derive(Debug, PartialEq)]
-        table Placement { at: Vec3, shelf: u16 }
-        table Audited;
-
-        struct Pair { a: u8, b: u8 }
-        enum State: u16 { Idle, Walking { speed: f32 } }
-        "#,
-    )
-    .unwrap();
-
-    assert_eq!(file.namespace.unwrap().to_string(), "game::combat");
-    assert_eq!(file.uses[0].to_string(), "game::math::Vec3");
-    assert_eq!(file.decls.len(), 14);
-
-    let health = &file.decls[0];
-    assert!(health.attrs.public);
-    assert_eq!(health.attrs.aliases[0].to_string(), "game::Hp");
-
-    assert_eq!(file.decls[1].kind, DeclKind::Component(None));
-    let DeclKind::Component(Some(TypeExpr::Path(path, args))) = &file.decls[2].kind else {
-        panic!()
-    };
-    assert_eq!(path.to_string(), "Str");
-    assert_eq!(args, &[TypeArg::Int(24)]);
-    let DeclKind::Component(Some(TypeExpr::Path(_, args))) = &file.decls[3].kind else {
-        panic!()
-    };
-    assert!(matches!(&args[0], TypeArg::Type(TypeExpr::Path(p, _)) if p.to_string() == "Id"));
-    assert!(matches!(
-        &file.decls[4].kind,
-        DeclKind::Component(Some(TypeExpr::Array(_, 4)))
-    ));
-    let DeclKind::Component(Some(TypeExpr::Enum(None, variants))) = &file.decls[5].kind else {
-        panic!()
-    };
-    assert_eq!(variants[1].fields[0].name.name.as_ref(), "level");
-
-    let DeclKind::Relation(follows) = &file.decls[7].kind else {
-        panic!()
-    };
-    assert_eq!(
-        (follows.targets, follows.sources, follows.cycles),
-        (Arity::One, Arity::Many, Cycles::Forbidden)
-    );
-    let DeclKind::Relation(commands) = &file.decls[8].kind else {
-        panic!()
-    };
-    assert_eq!(commands.sources, Arity::One);
-    assert_eq!(commands.on_target_delete, OnDelete::Delete);
-    assert!(commands.payload.is_some());
-    let DeclKind::Relation(near) = &file.decls[9].kind else {
-        panic!()
-    };
-    assert_eq!(near.payload, None);
-
-    let placement = &file.decls[10];
-    assert!(placement.attrs.rows);
-    assert_eq!(placement.attrs.derives.len(), 2);
-    assert_eq!(file.decls[11].kind, DeclKind::Table(Vec::new()));
-    let DeclKind::Enum(Some(tag), _) = &file.decls[13].kind else {
-        panic!()
-    };
-    assert_eq!(tag.name.as_ref(), "u16");
-}
-
-#[test]
-fn declaration_errors() {
-    assert_eq!(
-        error("relation R { targets: one, targets: many }"),
-        "1:28: `targets` is given twice"
-    );
-    assert_eq!(
-        error("relation R { kind: one }"),
-        "1:14: expected `targets`, `sources`, `cycles`, `on_target_delete`, or `payload`"
-    );
-    assert_eq!(
-        error("#[rows] component C;"),
-        "1:19: `#[rows]` applies to tables"
-    );
-    assert_eq!(
-        error("#[alias(a::B)] struct S { a: u8 }"),
-        "1:23: a struct takes no alias"
-    );
-    assert_eq!(
-        error("component C;\nnamespace a;"),
-        "2:1: a file has one namespace, declared first"
-    );
-    assert_eq!(
-        error("component C: Str<24"),
-        "1:20: expected `>`, found the end"
-    );
-}
-
-#[test]
-fn entities_nest_and_separate() {
-    let f = flat(
-        r#"
-        chief {
-            Health: 100.0,
-            Frozen,
-            guard { Health: 5.0 }
-            { Health: 1.0 }
-            Frozen { Health: 2.0 }
+        if let Some(parent) = record.parent {
+            write!(out, " ^{parent}").unwrap();
         }
-        { Name: "anon" }
-        "#,
-    );
-
-    assert_eq!(f.entities.len(), 5);
-    let (_, chief) = named(&f, "chief");
-    assert_eq!(
-        values(chief),
-        [
-            ("Health".into(), Some(Lit::Float(100.0))),
-            ("Frozen".into(), None),
-        ]
-    );
-    let (_, frozen) = named(&f, "Frozen");
-    assert_eq!(values(frozen), [("Health".into(), Some(Lit::Float(2.0)))]);
-    assert_eq!(f.entities[2].name, None);
-    assert_eq!(
-        values(&f.entities[4].entries),
-        [("Name".into(), Some(Lit::Str("anon".into())))]
-    );
-}
-
-#[test]
-fn separators_are_required_between_entries() {
-    assert_eq!(
-        error("e { Frozen Health: 1.0 }"),
-        "1:12: expected `,`, found `Health`"
-    );
-    assert_eq!(
-        error("e { a::b { } }"),
-        "1:5: an entity's name is one identifier"
-    );
-    assert_eq!(
-        error("Health: 1.0"),
-        "1:1: expected an entity or `for`, found `Health`"
-    );
-}
-
-#[test]
-fn values_and_expressions() {
-    let f = flat(
-        r#"
-        e {
-            A: 1 + 2 * 3,
-            B: (1 + 2) * 3,
-            C: 7 / 2,
-            D: 7.0 / 2,
-            E: -(4 % 3),
-            F: true,
-            G: "tab\there \u{263A} \"q\"",
-            H: { x: 1.5, y: [1, 2, 3] },
-            I: Walking { speed: 2.0 },
-            J: Idle,
-            K: 1_000_000,
-            L: 2.5e2,
-            M: Some(3),
+        out.push(':');
+        for entry in unit.entries(id as u32) {
+            match *entry {
+                Entry::Set { path, value: v, .. } => {
+                    write!(out, " {}", p.path_text(path)).unwrap();
+                    if let Some(v) = v {
+                        write!(out, "={}", value(p, v)).unwrap();
+                    }
+                }
+                Entry::Edge {
+                    rel,
+                    target,
+                    payload,
+                    ..
+                } => {
+                    write!(out, " {}({})", p.path_text(rel), value(p, target)).unwrap();
+                    if let Some(v) = payload {
+                        write!(out, "={}", value(p, v)).unwrap();
+                    }
+                }
+            }
+            out.push(';');
         }
-        "#,
+        out.push('\n');
+    }
+    out
+}
+
+fn dump(text: &str) -> String {
+    let p = ok(text);
+    dump_unit(&p, &p.main)
+}
+
+fn lines(expected: &str) -> String {
+    expected
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+#[test]
+fn records_and_entries() {
+    let out = dump(
+        "
+        player {
+            Position: Vec2(1.0, 2.0),
+            Health: 100,
+            Player,
+            Name: \"Ada\",
+        }
+        { Marker }
+        ",
     );
-    let (_, e) = named(&f, "e");
-    let v: Vec<_> = values(e).into_iter().map(|(_, v)| v.unwrap()).collect();
-    assert_eq!(v[0], Lit::Int(7));
-    assert_eq!(v[1], Lit::Int(9));
-    assert_eq!(v[2], Lit::Int(3));
-    assert_eq!(v[3], Lit::Float(3.5));
-    assert_eq!(v[4], Lit::Int(-1));
-    assert_eq!(v[5], Lit::Bool(true));
-    assert_eq!(v[6], Lit::Str("tab\there \u{263A} \"q\"".into()));
     assert_eq!(
-        v[7],
-        Lit::Struct(vec![
-            ("x".into(), Lit::Float(1.5)),
-            (
-                "y".into(),
-                Lit::Array(vec![Lit::Int(1), Lit::Int(2), Lit::Int(3)])
-            ),
-        ])
-    );
-    assert_eq!(
-        v[8],
-        Lit::Variant("Walking".into(), vec![("speed".into(), Lit::Float(2.0))])
-    );
-    assert_eq!(v[9], ident("Idle", None));
-    assert_eq!(v[10], Lit::Int(1_000_000));
-    assert_eq!(v[11], Lit::Float(250.0));
-    assert_eq!(
-        v[12],
-        Lit::Variant("Some".into(), vec![("0".into(), Lit::Int(3))])
+        out,
+        lines(
+            "
+            #0 player: Position=Vec2(1.0, 2.0); Health=100; Player; Name=\"Ada\";
+            #1: Marker;
+            "
+        )
     );
 }
 
 #[test]
-fn value_errors() {
-    assert_eq!(error("e { A: 1 / 0 }"), "1:8: division by zero");
-    assert_eq!(error("e { A: 1 + true }"), "1:8: arithmetic takes numbers");
-    assert_eq!(error("e { A: \"a\\0\" }"), "1:10: unknown escape");
-    assert_eq!(error("e { A: \"\\u{0}\" }"), "1:9: strings cannot hold NUL");
-    assert_eq!(error("e { A: { x: 1, x: 2 } }"), "1:16: `x` is given twice");
-    assert_eq!(error("e { A: 3u8 }"), "1:8: numbers take no suffix");
-    assert_eq!(error("_ { }"), "1:1: `_` is not a name");
+fn value_forms() {
+    let out = dump(
+        r##"
+        a {
+            S: { x: 1, y: -2.5e3 },
+            N: Color { r: 0xFFu8, g: 0b1010, b: 1_000 },
+            A: [1, 2, [3, 4]],
+            P: Mode::Fast,
+            B: true,
+            C: false,
+            R: r#"raw "x""#,
+            E: "line\n\t\"q\" \u{1F600} \x41",
+            Arith: (1 + 2) * 3 - 4 / 2 % 5,
+            Cast: 3 as f32 * 2.0,
+            Neg: -(1.5),
+            Long: crate::geo::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        }
+        "##,
+    );
+    assert_eq!(
+        out,
+        lines(
+            r#"
+            #0 a: S={x: 1, y: -(2.5e3)}; N=Color{r: 0xFFu8, g: 0b1010, b: 1_000}; A=[1, 2, [3, 4]]; P=Mode::Fast; B=true; C=false; R="raw \"x\""; E="line\n\t\"q\" 😀 A"; Arith=(((1 Add 2) Mul 3) Sub ((4 Div 2) Rem 5)); Cast=((3 as f32) Mul 2.0); Neg=-(1.5); Long=crate::geo::Vec3{x: 0.0, y: 0.0, z: 0.0};
+            "#
+        )
+    );
+}
+
+#[test]
+fn comments_and_trailing_commas() {
+    let out = dump(
+        "
+        // a line comment
+        a { /* block /* nested */ */ Tag, }
+        b {
+            Tag
+        }
+        ",
+    );
+    assert_eq!(out, lines("#0 a: Tag;\n#1 b: Tag;"));
+}
+
+#[test]
+fn nested_records_and_super() {
+    let out = dump(
+        "
+        ship {
+            Hull: 10,
+            turret {
+                Mount(super),
+                barrel { Mount(super), Of(ship) }
+            }
+        }
+        ",
+    );
+    assert_eq!(
+        out,
+        lines(
+            "
+            #0 ship: Hull=10;
+            #1 turret ^0: Mount(#0);
+            #2 barrel ^1: Mount(#1); Of(#0);
+            "
+        )
+    );
+}
+
+#[test]
+fn forward_references() {
+    let out = dump(
+        "
+        a { Likes(b) }
+        b { Likes(a) }
+        ",
+    );
+    assert_eq!(out, lines("#0 a: Likes(#1);\n#1 b: Likes(#0);"));
 }
 
 #[test]
 fn loops_and_indexed_names() {
-    let f = flat(
-        r#"
+    let out = dump(
+        "
         for i in 0..3 {
-            goblin[i] { Health: 100.0 - i * 10, Next: goblin[(i + 1) % 3] }
-        }
-        chief {
-            for i in 1..3 {
-                Commands(goblin[i]): i * 5,
+            node[i] {
+                Index: i,
+                Scaled: i * 2 + 1,
             }
         }
-        "#,
+        for i in 1..3 {
+            link[i] { Next(node[i - 1]) }
+        }
+        ",
     );
-
-    let goblins: Vec<u32> = (0..3)
-        .map(|i| named(&f, &format!("goblin[{i}]")).0)
-        .collect();
-    let (_, g1) = named(&f, "goblin[1]");
     assert_eq!(
-        values(g1),
-        [
-            ("Health".into(), Some(Lit::Float(90.0))),
-            ("Next".into(), Some(Lit::Entity(goblins[2]))),
-        ]
-    );
-    let (_, g2) = named(&f, "goblin[2]");
-    assert_eq!(values(g2)[1].1, Some(Lit::Entity(goblins[0])));
-
-    let (_, chief) = named(&f, "chief");
-    assert_eq!(
-        edges(chief),
-        [
-            (
-                "Commands".into(),
-                Lit::Entity(goblins[1]),
-                Some(Lit::Int(5))
-            ),
-            (
-                "Commands".into(),
-                Lit::Entity(goblins[2]),
-                Some(Lit::Int(10))
-            ),
-        ]
+        out,
+        lines(
+            "
+            #0 node[0]: Index=0; Scaled=((0 Mul 2) Add 1);
+            #1 node[1]: Index=1; Scaled=((1 Mul 2) Add 1);
+            #2 node[2]: Index=2; Scaled=((2 Mul 2) Add 1);
+            #3 link[1]: Next(#0);
+            #4 link[2]: Next(#1);
+            "
+        )
     );
 }
 
 #[test]
-fn references_point_forward_and_resolve_by_name() {
-    let f = flat(
-        r#"
-        a { Follows(b), Target: b }
-        b { State: a }
-        "#,
+fn sparse_and_mixed_indices() {
+    let out = dump(
+        "
+        n[5] { }
+        n[3] { }
+        n[1000] { }
+        n[-7] { }
+        n { }
+        refs {
+            A(n[5]), B(n[3]), C(n[1000]), D(n[-7]), E(n),
+        }
+        ",
     );
-    let (a, entries_a) = named(&f, "a");
-    let (b, entries_b) = named(&f, "b");
     assert_eq!(
-        edges(entries_a),
-        [("Follows".into(), ident("b", Some(b)), None)]
+        out,
+        lines(
+            "
+            #0 n[5]:
+            #1 n[3]:
+            #2 n[1000]:
+            #3 n[-7]:
+            #4 n:
+            #5 refs: A(#0); B(#1); C(#2); D(#3); E(#4);
+            "
+        )
     );
-    assert_eq!(values(entries_a)[0].1, Some(ident("b", Some(b))));
-    assert_eq!(values(entries_b)[0].1, Some(ident("a", Some(a))));
+    assert_eq!(
+        err("n[1000] { } n[1000] { }"),
+        "main.bp:1:13: `n[1000]` is declared twice"
+    );
+    assert_eq!(
+        err("n[2] { } x { A(n[200]) }"),
+        "main.bp:1:16: no record `n[200]`"
+    );
+    assert_eq!(err("n { } n { }"), "main.bp:1:7: `n` is declared twice");
+}
+
+#[test]
+fn loops_in_bodies_and_negative_variables() {
+    let out = dump(
+        "
+        root {
+            for i in -1..1 {
+                child[i] { Off: i }
+            }
+        }
+        ",
+    );
+    assert_eq!(
+        out,
+        lines(
+            "
+            #0 root:
+            #1 child[-1] ^0: Off=-(1);
+            #2 child[0] ^0: Off=0;
+            "
+        )
+    );
+}
+
+#[test]
+fn loop_bounds_fold() {
+    let out = dump("for i in 2 * 2 - 3..(10 / 3) as u8 { x[i] {} }");
+    assert_eq!(out, lines("#0 x[1]:\n#1 x[2]:"));
+    let out = dump("for i in 0..(300 as u8) { }");
+    assert_eq!(out, "");
+    assert_eq!(
+        err("for i in 0..2.0 { }"),
+        "main.bp:1:13: expected an integer, found a float"
+    );
+    assert_eq!(
+        err("for i in 0..(170141183460469231731687303715884105727 + 1) { }"),
+        "main.bp:1:14: the integer overflows"
+    );
+    assert_eq!(
+        err("for i in 0..1 / 0 { }"),
+        "main.bp:1:13: division by zero"
+    );
+    assert_eq!(
+        err("for i in 3..1 { }"),
+        "main.bp:1:1: the loop's range 3..1 runs backwards"
+    );
+    assert_eq!(
+        err("for i in 0..300u8 { }"),
+        "main.bp:1:13: `300u8` is out of range for `u8`"
+    );
+    assert_eq!(
+        err("for i in 0..(Size { n: 1 }) { }"),
+        "main.bp:1:14: expected an integer: a literal, a loop variable, or arithmetic on them",
+        "a struct in parentheses parses, and is refused by folding"
+    );
+    assert_eq!(
+        err("for i in 0..n { }"),
+        "main.bp:1:13: expected an integer: a literal, a loop variable, or arithmetic on them"
+    );
+}
+
+#[test]
+fn scopes_out_and_in() {
+    let out = dump(
+        "
+        inventory {
+            Contains -> {
+                sword { Item }
+                shield { Item }
+            }
+        }
+        parent {
+            ChildOf <- {
+                for i in 0..2 { kid[i] { } }
+            }
+        }
+        ",
+    );
+    assert_eq!(
+        out,
+        lines(
+            "
+            #0 inventory: Contains(#1); Contains(#2);
+            #1 sword ^0: Item;
+            #2 shield ^0: Item;
+            #3 parent:
+            #4 kid[0] ^3: ChildOf(#3);
+            #5 kid[1] ^3: ChildOf(#3);
+            "
+        )
+    );
+}
+
+#[test]
+fn scope_payloads() {
+    let out = dump(
+        "
+        a {
+            Owes: 5 -> { b { } }
+            Slot: 1 <- { c { } }
+        }
+        ",
+    );
+    assert_eq!(
+        out,
+        lines(
+            "
+            #0 a: Owes(#1)=5;
+            #1 b ^0:
+            #2 c ^0: Slot(#0)=1;
+            "
+        )
+    );
+}
+
+#[test]
+fn edge_payloads_and_overrides() {
+    let out = dump(
+        "
+        a {
+            Health: 1,
+            Likes(b): 3,
+            Health: 2,
+            Likes(b): 4,
+            Likes(a),
+        }
+        b { }
+        ",
+    );
+    assert_eq!(out, lines("#0 a: Health=2; Likes(#1)=4; Likes(#0);\n#1 b:"));
+}
+
+#[test]
+fn removals() {
+    let out = dump(
+        "
+        a {
+            Health: 1,
+            Tag,
+            Likes(b),
+            Likes(c),
+            !Tag,
+            !Likes(b),
+        }
+        b { Likes(a), Likes(c), !Likes }
+        c { }
+        ",
+    );
+    assert_eq!(out, lines("#0 a: Health=1; Likes(#2);\n#1 b:\n#2 c:"));
+    assert_eq!(
+        err("a { !Tag }"),
+        "main.bp:1:5: `Tag` has no value or edges here to remove"
+    );
+    assert_eq!(
+        err("a { Likes(b), !Likes(a) } b { }"),
+        "main.bp:1:15: there is no edge `Likes(a)` here to remove"
+    );
+}
+
+#[test]
+fn super_errors() {
+    assert_eq!(
+        err("a { Of(super) }"),
+        "main.bp:1:8: `super` is used outside a nested record"
+    );
+    assert_eq!(
+        err("template t { Of(super) }"),
+        "main.bp:1:17: `super` is used at a template's root"
+    );
 }
 
 #[test]
 fn reference_errors() {
-    assert_eq!(error("a { T: b[1] }"), "1:8: no entity `b[1]`");
-    assert_eq!(error("a { }\na { }"), "2:1: `a` is declared twice");
+    assert_eq!(err("a { Of(b[1]) }"), "main.bp:1:8: no record `b[1]`");
     assert_eq!(
-        error("a { P: super }"),
-        "1:8: `super` is used outside a nested entity"
+        err("a { Of(Thing) }"),
+        "main.bp:1:8: an edge's target is a record or a parameter"
     );
+    assert_eq!(err("a { } a { }"), "main.bp:1:7: `a` is declared twice");
     assert_eq!(
-        error("for i in 0..2 { a { } }"),
-        "1:17: `a` is declared twice"
+        err("for i in 0..2 { a[0] { } }"),
+        "main.bp:1:17: `a[0]` is declared twice"
     );
 }
 
 #[test]
-fn scopes_relate_each_entity_inside() {
-    let f = flat(
-        r#"
-        window {
-            ChildOf <- {
-                title { Text: 1 }
-                row {
-                    ChildOf <- {
-                        ok { }
-                        cancel { }
-                    }
-                }
-            }
-        }
-        chief {
-            Commands: 5 -> {
-                for i in 0..2 { goblin[i] { } }
-            }
-        }
-        "#,
-    );
-
-    let (window, _) = named(&f, "window");
-    let (row, _) = named(&f, "row");
-    for (name, parent) in [
-        ("title", window),
-        ("row", window),
-        ("ok", row),
-        ("cancel", row),
-    ] {
-        let (_, entries) = named(&f, name);
-        assert_eq!(
-            edges(entries),
-            [("ChildOf".into(), Lit::Entity(parent), None)],
-            "{name}"
-        );
-    }
-
-    let (_, chief) = named(&f, "chief");
-    let g: Vec<u32> = (0..2)
-        .map(|i| named(&f, &format!("goblin[{i}]")).0)
-        .collect();
+fn syntax_errors() {
     assert_eq!(
-        edges(chief),
-        [
-            ("Commands".into(), Lit::Entity(g[0]), Some(Lit::Int(5))),
-            ("Commands".into(), Lit::Entity(g[1]), Some(Lit::Int(5))),
-        ]
+        err("a { X: 1 Y }"),
+        "main.bp:1:10: expected `,` or `}`, found `Y`"
     );
-}
-
-#[test]
-fn scopes_hold_only_entities() {
+    assert_eq!(err("a { X: }"), "main.bp:1:8: expected a value, found `}`");
     assert_eq!(
-        error("e { ChildOf <- { Health: 1 } }"),
-        "1:18: expected an entity or `for`, found `Health`"
+        err("a { X: 'c' }"),
+        "main.bp:1:8: character literals are not supported; use a string"
+    );
+    assert_eq!(err("a { X: \"\\q\" }"), "main.bp:1:9: unknown escape `\\q`");
+    assert_eq!(
+        dump("a { X: \"one \\\r\n    two\", Y: \"three \\\n  four\" }"),
+        lines("#0 a: X=\"one two\"; Y=\"three four\";")
+    );
+    assert_eq!(
+        err("42"),
+        "main.bp:1:1: expected a record, `for`, `template`, or `use`, found `42`"
+    );
+    assert_eq!(
+        err("a { X: Y(super::) }"),
+        "main.bp:1:17: expected a name, found `)`"
     );
 }
 
 #[test]
-fn super_is_the_enclosing_entity() {
-    let f = flat(
-        r#"
-        root {
-            child { Owner(super), leaf { Owner(super) } }
-        }
-        "#,
-    );
-    let (root, _) = named(&f, "root");
-    let (child, entries) = named(&f, "child");
-    assert_eq!(edges(entries), [("Owner".into(), Lit::Entity(root), None)]);
-    let (_, leaf) = named(&f, "leaf");
-    assert_eq!(edges(leaf), [("Owner".into(), Lit::Entity(child), None)]);
+fn super_paths_are_paths() {
+    let out = dump("a { X: super::Mode::A, super::Tag }");
+    assert_eq!(out, lines("#0 a: X=super::Mode::A; super::Tag;"));
 }
 
 #[test]
-fn templates_expand_on_their_own() {
-    let t = template(
-        r#"
-        template enemy($target: Id, $hp: f32 = 100.0) {
+fn arithmetic_operands() {
+    assert_eq!(
+        err("template t($n: u32) { X: $n + 1 }"),
+        "main.bp:1:26: parameters are used whole and take no part in arithmetic"
+    );
+    assert_eq!(
+        err("a { X: Mode::A * 2 }"),
+        "main.bp:1:8: only numbers and loop variables take part in arithmetic"
+    );
+    assert_eq!(
+        err("a { X: 1 as Foo }"),
+        "main.bp:1:8: `as` takes a primitive numeric type"
+    );
+}
+
+#[test]
+fn templates_lower_on_their_own() {
+    let p = ok("
+        template goblin($hp: u32 = 10, $target: Entity, $pos: geo::Vec<f32, 2>) {
             Health: $hp,
-            Follows($target),
-            weapon { Damage: 10.0, Owner(super) }
-            Wields(weapon),
+            Hunts($target),
+            Position: $pos,
+            weapon { Held(super), Damage: [1, 2] }
         }
-        "#,
-    );
-    assert_eq!(t.defaults, [None, Some(Lit::Float(100.0))]);
-
-    let root = &t.flat.entities[0];
-    assert_eq!(root.name, None);
+        template marker { Tag }
+        ");
+    assert_eq!(p.main.records.len(), 0);
+    let t = p.template("goblin").unwrap();
+    assert_eq!(t.params.len(), 3);
+    assert_eq!(p.name(t.params[0].name), "hp");
+    assert_eq!(ty(&p, t.params[0].ty), "u32");
+    assert_eq!(value(&p, t.params[0].default.unwrap()), "10");
+    assert_eq!(t.params[1].default, None);
+    assert_eq!(ty(&p, t.params[2].ty), "geo::Vec<f32, 2>");
     assert_eq!(
-        values(&root.entries),
-        [("Health".into(), Some(Lit::Param(1)))]
+        dump_unit(&p, &t.unit),
+        lines(
+            "
+            #0: Health=$0; Position=$2; Hunts($1);
+            #1 weapon ^0: Damage=[1, 2]; Held(#0);
+            "
+        )
     );
-    assert_eq!(
-        edges(&root.entries),
-        [
-            ("Follows".into(), Lit::Param(0), None),
-            ("Wields".into(), ident("weapon", Some(1)), None),
-        ]
-    );
-    let (weapon, entries) = named(&t.flat, "weapon");
-    assert_eq!(weapon, 1);
-    assert_eq!(edges(entries), [("Owner".into(), Lit::Entity(0), None)]);
+    let m = p.template("marker").unwrap();
+    assert!(m.params.is_empty());
+    assert_eq!(dump_unit(&p, &m.unit), "#0: Tag;\n");
 }
 
 #[test]
-fn spreads_stay_entries() {
-    let f = flat(
-        r#"
-        player { }
-        grunt { ..enemy(player), Health: 50.0 }
-        "#,
-    );
-    let (player, _) = named(&f, "player");
-    let (_, g) = named(&f, "grunt");
-    let Entry::Spread { template, args, .. } = &g[0] else {
-        panic!("expected a spread");
-    };
-    assert_eq!(template.to_string(), "enemy");
-    assert_eq!(args, &[ident("player", Some(player))]);
-    assert_eq!(values(g), [("Health".into(), Some(Lit::Float(50.0)))]);
+fn template_types() {
+    let p = ok("template t($a: [u8; 4], $b: (f32, Vec<u8>), $c: ()) { }");
+    let t = p.template("t").unwrap();
+    let tys: Vec<String> = t.params.iter().map(|pa| ty(&p, pa.ty)).collect();
+    assert_eq!(tys, ["[u8; 4]", "(f32, Vec<u8>)", "()"]);
 }
 
 #[test]
-fn template_names_do_not_see_the_file() {
-    let t = template("template t() { Target: outside }\noutside { }");
-    assert_eq!(
-        values(&t.flat.entities[0].entries)[0].1,
-        Some(ident("outside", None))
+fn spreads() {
+    let out = dump(
+        "
+        template base { Alive, Health: 1 }
+        template goblin($hp: u32, $boss: Entity) {
+            ..base,
+            Health: $hp,
+            Serves($boss),
+            club { Held(super) }
+        }
+        king { }
+        g { ..goblin(5, king), Health: 7 }
+        ",
     );
+    assert_eq!(
+        out,
+        lines(
+            "
+            #0 king:
+            #1 g: Alive; Health=7; Serves(#0);
+            #2 club ^1: Held(#1);
+            "
+        )
+    );
+}
+
+#[test]
+fn spread_names_are_scoped() {
+    let out = dump(
+        "
+        template pair {
+            left { Next(right) }
+            right { Next(left) }
+        }
+        a { ..pair }
+        b { ..pair }
+        left { }
+        ",
+    );
+    assert_eq!(
+        out,
+        lines(
+            "
+            #0 a:
+            #1 left ^0: Next(#2);
+            #2 right ^0: Next(#1);
+            #3 b:
+            #4 left ^3: Next(#5);
+            #5 right ^3: Next(#4);
+            #6 left:
+            "
+        )
+    );
+}
+
+#[test]
+fn spread_overrides_and_removals() {
+    let out = dump(
+        "
+        template t($x: Entity) { A: 1, B, Likes($x) }
+        x { }
+        y { ..t(x), !B, A: 2, !Likes(x) }
+        ",
+    );
+    assert_eq!(out, lines("#0 x:\n#1 y: A=2;"));
+}
+
+#[test]
+fn template_param_edges_and_records_as_args() {
+    let out = dump(
+        "
+        template follow($who: Entity) { Follows($who), Leader: $who }
+        boss { }
+        a { ..follow(boss) }
+        b { ..follow(who: a) }
+        ",
+    );
+    assert_eq!(
+        out,
+        lines(
+            "
+            #0 boss:
+            #1 a: Leader=#0; Follows(#0);
+            #2 b: Leader=#1; Follows(#1);
+            "
+        )
+    );
+}
+
+#[test]
+fn spreads_inside_loops_and_templates() {
+    let out = dump(
+        "
+        template cell($i: i32) { Index: $i }
+        template row { for i in 0..2 { c[i] { ..cell(i) } } }
+        grid { ..row }
+        ",
+    );
+    assert_eq!(
+        out,
+        lines(
+            "
+            #0 grid:
+            #1 c[0] ^0: Index=0;
+            #2 c[1] ^0: Index=1;
+            "
+        )
+    );
+}
+
+#[test]
+fn argument_rules() {
+    let t = "template t($a: u32, $b: u32 = 2, $c: u32 = 3) { A: $a, B: $b, C: $c }\n";
+    let with = |body: &str| format!("{t}x {{ {body} }}");
+
+    assert_eq!(dump(&with("..t(1)")), lines("#0 x: A=1; B=2; C=3;"));
+    assert_eq!(dump(&with("..t(1, 5)")), lines("#0 x: A=1; B=5; C=3;"));
+    assert_eq!(
+        dump(&with("..t(c: 9, a: 1)")),
+        lines("#0 x: A=1; B=2; C=9;")
+    );
+    assert_eq!(dump(&with("..t(1, c: 9)")), lines("#0 x: A=1; B=2; C=9;"));
+    assert_eq!(
+        err(&with("..t(a: 1, 2)")),
+        "main.bp:2:15: a positional argument cannot follow a named one"
+    );
+    assert_eq!(
+        err(&with("..t(1, a: 2)")),
+        "main.bp:2:12: `a` is given twice"
+    );
+    assert_eq!(
+        err(&with("..t(1, 2, 3, 4)")),
+        "main.bp:2:18: template `t` takes 3 arguments"
+    );
+    assert_eq!(
+        err(&with("..t(d: 1)")),
+        "main.bp:2:9: template `t` has no parameter `d`"
+    );
+    assert_eq!(err(&with("..t()")), "main.bp:2:5: template `t` needs `a`");
+    assert_eq!(err(&with("..t")), "main.bp:2:5: template `t` needs `a`");
+    assert_eq!(
+        err("template u($a: u8, $b: u8) { }\nx { ..u(b: 1) }\ny { }"),
+        "main.bp:2:5: template `u` needs `a`"
+    );
+    assert_eq!(
+        err("template u($a: u8, $b: u8) { }\nx { ..u }"),
+        "main.bp:2:5: template `u` needs `a`, `b`"
+    );
+}
+
+#[test]
+fn optional_parentheses() {
+    let out = dump(
+        "
+        template d($a: u8 = 1, $b: u8 = 2) { A: $a, B: $b }
+        template e { E }
+        template f() { F }
+        x { ..d, ..e, ..f, ..e(), ..f() }
+        ",
+    );
+    assert_eq!(out, lines("#0 x: A=1; B=2; E; F;"));
 }
 
 #[test]
 fn template_errors() {
-    assert_eq!(error("template t() { A: $b }"), "1:20: no parameter `$b`");
+    assert_eq!(err("x { ..nope }"), "main.bp:1:5: no template `nope`");
     assert_eq!(
-        error("template t($a: f32) { A: $a * 2 }"),
-        "1:27: `$a` stands for a whole value; it cannot be computed with"
+        err("template t { ..t } x { ..t }"),
+        "main.bp:1:14: template `t` spreads itself"
     );
     assert_eq!(
-        error("template t($n: u8) { for i in 0..$n { x[i] { } } }"),
-        "1:35: `$n` stands for a whole value; it cannot be computed with"
+        err("template a { ..b } template b { ..a } x { }"),
+        "main.bp:1:33: template `a` spreads itself"
     );
     assert_eq!(
-        error("template t($a: u8, $b: u8 = $a) { }"),
-        "1:30: no parameter `$a`"
+        err("template t { } template t { }"),
+        "main.bp:1:16: template `t` is declared twice"
     );
     assert_eq!(
-        error("template t() { Owner(super) }"),
-        "1:22: `super` is used outside a nested entity"
+        err("template t($a: u8, $a: u8) { }"),
+        "main.bp:1:20: parameter `$a` is declared twice"
     );
-    assert_eq!(error("e { A: $a }"), "1:9: no parameter `$a`");
+    assert_eq!(
+        err("template t($a: u8 = $b) { }"),
+        "main.bp:1:21: a default cannot use parameters"
+    );
+    assert_eq!(
+        err("template t { X: $p }"),
+        "main.bp:1:17: no parameter `$p`"
+    );
 }
 
 #[test]
-fn members_keep_their_order() {
-    let file = parse("e { A: 1, B(x), C -> { }, ..t(), for i in 0..1 { } }\nx { }").unwrap();
-    let Member::Entity(e) = &file.members[0] else {
-        panic!()
+fn extra_sources_and_modules() {
+    let main = src("
+        use monsters::goblin;
+        use items::*;
+        a { ..goblin, ..sword, ..monsters::orc(2), ..monsters::boss::king }
+        ");
+    let monsters = Source {
+        name: "monsters.bp",
+        module: "monsters",
+        text: "
+            template goblin { Goblin, ..self::boss::minion }
+            template orc($n: u8) { Orc: $n, ..helper }
+            template helper { Helper }
+            ignored { Never }
+        ",
     };
-    assert!(matches!(e.body[0], Member::Value { .. }));
-    assert!(matches!(e.body[1], Member::Edge { .. }));
-    assert!(matches!(e.body[2], Member::Scope { .. }));
-    assert!(matches!(e.body[3], Member::Spread { .. }));
-    assert!(matches!(e.body[4], Member::For(_)));
+    let boss = Source {
+        name: "boss.bp",
+        module: "monsters::boss",
+        text: "template king { King }\ntemplate minion { Minion }",
+    };
+    let items = Source {
+        name: "items.bp",
+        module: "items",
+        text: "template sword { Sword }",
+    };
+    let p = compile(main, &[monsters, boss, items]).unwrap();
+    assert_eq!(
+        dump_unit(&p, &p.main),
+        lines("#0 a: Goblin; Minion; Sword; Orc=2; Helper; King;")
+    );
+    assert!(
+        p.templates.is_empty(),
+        "only the main source's templates are kept"
+    );
+    assert_eq!(p.uses.len(), 2);
+    assert!(!p.uses[0].glob);
+    assert_eq!(p.path_text(p.uses[0].path), "monsters::goblin");
+    assert!(p.uses[1].glob);
+    assert_eq!(p.path_text(p.uses[1].path), "items");
 }
 
 #[test]
-fn comments_are_skipped() {
-    let f = flat("// line\ne { /* block */ A: 1, // trailing\n B: 2 }\n/* end */");
-    assert_eq!(values(&f.entities[0].entries).len(), 2);
-    assert_eq!(error("e { } /* open"), "1:7: unterminated comment");
+fn extra_source_errors_render_with_their_name() {
+    let main = src("use lib::*;\na { ..broken }");
+    let lib = Source {
+        name: "lib.bp",
+        module: "lib",
+        text: "template broken {\n    Of(super)\n}",
+    };
+    let sources = [main, lib];
+    let e = compile(main, &[lib]).unwrap_err();
+    assert_eq!(
+        e.render(&sources),
+        "lib.bp:2:8: `super` is used at a template's root"
+    );
 }
 
 #[test]
-fn parentheses_are_optional_without_arguments() {
-    let f = flat(
+fn ambiguous_imports() {
+    let main = src("use a::*;\nuse b::*;\nx { ..t }");
+    let a = Source {
+        name: "a.bp",
+        module: "a",
+        text: "template t { A }",
+    };
+    let b = Source {
+        name: "b.bp",
+        module: "b",
+        text: "template t { B }",
+    };
+    let e = compile(main, &[a, b]).unwrap_err();
+    assert_eq!(
+        e.render(&[main, a, b]),
+        "main.bp:3:5: template `t` is ambiguous: more than one `use` brings one in"
+    );
+    let own = src("use a::*;\ntemplate t { Own }\nx { ..t }");
+    let p = compile(own, &[a]).unwrap();
+    assert_eq!(
+        dump_unit(&p, &p.main),
+        "#0 x: Own;\n",
+        "the own module comes first"
+    );
+}
+
+#[test]
+fn names_and_spans() {
+    let p = ok("for i in 0..2 { n[i] { } }\nsolo { X: 1 }");
+    let names: Vec<String> = p
+        .main
+        .names
+        .iter()
+        .map(|(n, id)| format!("{}{:?}={id}", p.name(n.symbol), n.index))
+        .collect();
+    assert_eq!(names, ["nSome(0)=0", "nSome(1)=1", "soloNone=2"]);
+    let Entry::Set {
+        value: Some(v),
+        span,
+        ..
+    } = p.main.entries(2)[0]
+    else {
+        panic!("expected a set");
+    };
+    let text = "for i in 0..2 { n[i] { } }\nsolo { X: 1 }";
+    assert_eq!(&text[(span.start as usize)..(span.end as usize)], "X: 1");
+    let vs = p.value_span(v);
+    assert_eq!(&text[(vs.start as usize)..(vs.end as usize)], "1");
+}
+
+#[test]
+#[ignore = "timing run"]
+fn hundred_thousand_records() {
+    let mut text =
+        String::from("template unit($i: i32) { Index: $i, Health: 100, Pos: Vec2(1.0, 2.0) }\n");
+    text.push_str("for i in 0..100000 { u[i] { ..unit(i), Next(u[(i + 1) % 100000]) } }\n");
+    let start = std::time::Instant::now();
+    let p = ok(&text);
+    let elapsed = start.elapsed();
+    assert_eq!(p.main.records.len(), 100_000);
+    println!(
+        "100k records: {elapsed:?} ({:.0} ns/record)",
+        (elapsed.as_nanos() as f64) / 100_000.0
+    );
+}
+
+/// The text record 0's first entry holds.
+fn shown(text: &str) -> String {
+    let p = ok(text);
+    let Entry::Set { value: Some(v), .. } = p.main.entries(0)[0] else {
+        panic!("expected a set with a value");
+    };
+    match p.value(v) {
+        Value::Str(s) => p.str(s).to_string(),
+        other => panic!("expected text, found {other:?}"),
+    }
+}
+
+/// Checks that the blueprint string `$bp` shows what `format!` shows.
+macro_rules! same {
+    ($bp:literal, $($rust:tt)+) => {
+        assert_eq!(
+            shown(&format!("a {{ X: \"{}\" }}", $bp)),
+            format!($($rust)+),
+            "blueprint string \"{}\"",
+            $bp
+        );
+    };
+}
+
+#[test]
+fn format_integers() {
+    same!("{3}", "{}", 3);
+    same!("{-3}", "{}", -3);
+    same!(
+        "{3:5}|{3:<5}|{3:^5}|{3:>5}",
+        "{:5}|{:<5}|{:^5}|{:>5}",
+        3,
+        3,
+        3,
+        3
+    );
+    same!("{3:*^7}|{3:-<4}", "{:*^7}|{:-<4}", 3, 3);
+    same!("{3:+}|{-3:+}|{0:+}", "{:+}|{:+}|{:+}", 3, -3, 0);
+    same!(
+        "{3:05}|{-3:05}|{3:+05}|{3:<05}",
+        "{:05}|{:05}|{:+05}|{:<05}",
+        3,
+        -3,
+        3,
+        3
+    );
+    same!(
+        "{255:x}|{255:X}|{255:#x}|{255:#010x}",
+        "{:x}|{:X}|{:#x}|{:#010x}",
+        255,
+        255,
+        255,
+        255
+    );
+    same!(
+        "{-1:x}|{-1i8:x}|{-1i64:X}|{-2:+x}",
+        "{:x}|{:x}|{:X}|{:+x}",
+        -1,
+        -1i8,
+        -1i64,
+        -2
+    );
+    same!(
+        "{5:o}|{5:#o}|{5:b}|{5:#b}|{5:#010b}",
+        "{:o}|{:#o}|{:b}|{:#b}|{:#010b}",
+        5,
+        5,
+        5,
+        5,
+        5
+    );
+    same!(
+        "{1234:e}|{1234:.2e}|{1234:E}|{-1234:+e}",
+        "{:e}|{:.2e}|{:E}|{:+e}",
+        1234,
+        1234,
+        1234,
+        -1234
+    );
+    same!(
+        "{3:?}|{3:#?}|{255:x?}|{255:X?}|{3:5?}",
+        "{:?}|{:#?}|{:x?}|{:X?}|{:5?}",
+        3,
+        3,
+        255,
+        255,
+        3
+    );
+    same!(
+        "{200u8:+}|{5:.3}|{-128i8:x}",
+        "{:+}|{:.3}|{:x}",
+        200u8,
+        5,
+        -128i8
+    );
+}
+
+#[test]
+#[allow(overflowing_literals, clippy::unnecessary_cast)]
+fn format_arithmetic_and_casts() {
+    same!(
+        "{3 * 4 + 1}|{10 / 3}|{-7 % 3}|{7 - 10}",
+        "{}|{}|{}|{}",
+        3 * 4 + 1,
+        10 / 3,
+        -7 % 3,
+        7 - 10
+    );
+    same!(
+        "{(7 - 10) as u8}|{300 as u8 as i32}|{2u8 * 3}",
+        "{}|{}|{}",
+        (7 - 10) as u8,
+        300 as u8 as i32,
+        2u8 * 3
+    );
+    same!(
+        "{1.5 as i32}|{-1.5 as u8}|{1e10 as i32}|{3 as f32 / 2.0}",
+        "{}|{}|{}|{}",
+        1.5 as i32,
+        -1.5 as u8,
+        1e10 as i32,
+        3 as f32 / 2.0
+    );
+    same!(
+        "{0.1f32 + 0.2f32}|{0.1 + 0.2}|{1.0 / 3.0}",
+        "{}|{}|{}",
+        0.1f32 + 0.2f32,
+        0.1 + 0.2,
+        1.0 / 3.0
+    );
+}
+
+#[test]
+fn format_floats() {
+    same!(
+        "{1.5}|{1.0}|{0.1f32}|{0.1}|{1e21}|{-0.0}",
+        "{}|{}|{}|{}|{}|{}",
+        1.5,
+        1.0,
+        0.1f32,
+        0.1,
+        1e21,
+        -0.0
+    );
+    same!(
+        "{1.5:.3}|{1.5:8.2}|{-1.5:08.2}|{1.5:+}|{1.5:<8}|{1.5:^9.1}",
+        "{:.3}|{:8.2}|{:08.2}|{:+}|{:<8}|{:^9.1}",
+        1.5,
+        1.5,
+        -1.5,
+        1.5,
+        1.5,
+        1.5
+    );
+    same!(
+        "{1.5:e}|{1234.5:.2E}|{1.0:?}|{0.1f32:?}|{2.5:.1?}",
+        "{:e}|{:.2E}|{:?}|{:?}|{:.1?}",
+        1.5,
+        1234.5,
+        1.0,
+        0.1f32,
+        2.5
+    );
+}
+
+#[test]
+fn format_text_and_booleans() {
+    same!(
+        r#"{"ab"}|{"ab":>5}|{"ab":-^6}|{"abcdef":.3}|{"abcdef":>5.3}"#,
+        "{}|{:>5}|{:-^6}|{:.3}|{:>5.3}",
+        "ab",
+        "ab",
+        "ab",
+        "abcdef",
+        "abcdef"
+    );
+    same!(
+        r#"{"a\"b":?}|{"ab":10?}|{"ab":05}|{"ab":+}"#,
+        "{:?}|{:10?}|{:05}|{:+}",
+        "a\"b",
+        "ab",
+        "ab",
+        "ab"
+    );
+    same!(
+        "{true}|{false:>7}|{true:?}|{true:.2}|{false:^9?}",
+        "{}|{:>7}|{:?}|{:.2}|{:^9?}",
+        true,
+        false,
+        true,
+        true,
+        false
+    );
+    same!(r#"{{}} {3} a\n{{x}}"#, "{{}} {} a\n{{x}}", 3);
+    same!(r#"{r"raw{}"}|é{"ü":>3}"#, "{}|é{:>3}", "raw{}", "ü");
+}
+
+#[test]
+fn format_in_loops_and_spreads() {
+    let out = dump(
         r#"
-        template frozen { Frozen }
-        template unit($hp: f32 = 10.0) { Health: $hp }
-        a { ..frozen, ..unit }
-        b { ..frozen(), ..unit() }
+        template guard($n: u32, $tag: Str<8> = "east") { Name: "guard_{$n:03}_{$tag}" }
+        for i in 0..3 {
+            n[i] { Name: "goblin_{i}", Label: "{i * 10:>4}|" }
+        }
+        g { ..guard(7) }
         "#,
     );
-    let spreads = |entries: &[Entry]| -> Vec<(String, usize)> {
-        entries
-            .iter()
-            .map(|e| match e {
-                Entry::Spread { template, args, .. } => (template.to_string(), args.len()),
-                _ => panic!("expected a spread"),
-            })
-            .collect()
-    };
-    let (_, a) = named(&f, "a");
-    let (_, b) = named(&f, "b");
-    assert_eq!(spreads(a), spreads(b));
-    assert_eq!(spreads(a), [("frozen".into(), 0), ("unit".into(), 0)]);
+    assert_eq!(
+        out,
+        lines(
+            r#"
+            #0 n[0]: Name="goblin_0"; Label="   0|";
+            #1 n[1]: Name="goblin_1"; Label="  10|";
+            #2 n[2]: Name="goblin_2"; Label="  20|";
+            #3 g: Name="guard_007_east";
+            "#
+        )
+    );
+}
+
+#[test]
+fn format_holes_with_parameters_stay() {
+    let p = ok(r#"
+        template t($n: u32, $who: Str<8>) {
+            Name: "{$who:>6}#{$n}",
+            Fixed: "{2 + 3}{{x}}",
+            Mixed: "a{1}b{$n:03}c{2}",
+            Plain: "id {$n}",
+        }
+        "#);
+    let t = p.template("t").unwrap();
+    assert_eq!(
+        dump_unit(&p, &t.unit),
+        lines(
+            r#"
+            #0: Name=f"{$1:>6}#{$0:}"; Fixed="5{x}"; Mixed=f"a1b{$0:03}c2"; Plain=f"id {$0:}";
+            "#
+        )
+    );
+}
+
+#[test]
+fn format_errors() {
+    let e = |text: &str| err(&format!("a {{ X: {text} }}"));
+    assert_eq!(
+        e(r#""{1.5:x}""#),
+        "main.bp:1:10: a float cannot be shown in hexadecimal, octal, or binary"
+    );
+    assert_eq!(
+        e(r#""{"a":x}""#),
+        "main.bp:1:10: text cannot be shown in hexadecimal, octal, binary, or exponent form"
+    );
+    assert_eq!(
+        e(r#""{n}""#),
+        "main.bp:1:10: a hole shows a number, text, a boolean, a loop variable, or a parameter"
+    );
+    assert_eq!(
+        e(r#""{3:w$}""#),
+        "main.bp:1:12: width and precision are written as numbers here"
+    );
+    assert_eq!(
+        e(r#""{3:.*}""#),
+        "main.bp:1:12: width and precision are written as numbers here"
+    );
+    assert_eq!(
+        e(r#""{3:zz}""#),
+        "main.bp:1:12: `zz` is not a valid format spec"
+    );
+    assert_eq!(
+        e(r#""{1 + 2.0}""#),
+        "main.bp:1:10: an integer and a float cannot be combined; cast one with `as`"
+    );
+    assert_eq!(
+        e(r#""{2u8 + 3i8}""#),
+        "main.bp:1:10: mismatched types `u8` and `i8`; cast one with `as`"
+    );
+    assert_eq!(
+        e(r#""{300u8}""#),
+        "main.bp:1:10: the value 300 is out of range for `u8`"
+    );
+    assert_eq!(
+        e(r#""{3000000000}""#),
+        "main.bp:1:10: the value 3000000000 is out of range for `i32`"
+    );
+    assert_eq!(
+        e(r#""{-1u8}""#),
+        "main.bp:1:10: a value of the unsigned type `u8` cannot be negated"
+    );
+    assert_eq!(
+        e(r#""{200u8 + 100}""#),
+        "main.bp:1:10: the arithmetic overflows `u8`"
+    );
+    assert_eq!(e(r#""{1 / 0}""#), "main.bp:1:10: division by zero");
+    assert_eq!(
+        e(r#""a }""#),
+        "main.bp:1:11: a `}` in a string is written `}}`"
+    );
+    assert_eq!(e(r#""{ {x: 1} }""#), "main.bp:1:11: a hole cannot hold `{`");
+    assert_eq!(err(r#"a { X: "{3"#), "main.bp:1:11: unterminated string");
+    assert_eq!(e(r#""{3:>4""#), "main.bp:1:11: unterminated hole");
+    assert_eq!(
+        e(r#""{true + 1}""#),
+        "main.bp:1:10: only numbers and loop variables take part in arithmetic"
+    );
+    assert_eq!(
+        err(r#"template t($p: u32) { X: "{$p + 1}" }"#),
+        "main.bp:1:28: parameters are used whole and take no part in arithmetic"
+    );
+    assert_eq!(
+        err("a { X: \"\\{\" }"),
+        "main.bp:1:9: unknown escape `\\{`; a brace is written `{{`"
+    );
+}
+
+#[test]
+fn raw_identifiers() {
+    let out = dump("r#type { r#struct::r#match: 1, Next(r#type) }");
+    assert_eq!(out, lines("#0 r#type: r#struct::r#match=1; Next(#0);"));
 }

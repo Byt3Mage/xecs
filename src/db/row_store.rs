@@ -3,7 +3,7 @@ use std::ptr::NonNull;
 use crate::{
     db::{Database, TableRow, TableRows},
     id::Id,
-    query::access::Target,
+    query::{access::Target, filter::QueryFilter},
 };
 
 /// Rows kept by id outside archetypes, at most one per id, which queries
@@ -12,6 +12,7 @@ use crate::{
 ///
 /// # Safety
 /// - `TARGET` names everything `get` and `get_mut` reach, per row.
+/// - `Filter` accepts the archetype of every id the store holds a row for.
 /// - `store` returns a handle valid while the database is structurally
 ///   unchanged.
 /// - `find` returns only slots of rows the store holds, the slot of `id`'s
@@ -28,9 +29,18 @@ pub unsafe trait RowStore: 'static {
     #[doc(hidden)]
     type Slot: Copy;
 
+    /// The archetypes `Row<&Self>` matches.
+    #[doc(hidden)]
+    type Filter: QueryFilter;
+
     /// What a term reading or writing rows of this store accesses.
     #[doc(hidden)]
     const TARGET: Target;
+
+    /// Whether the rows are only read: `Row<&mut Self>` and
+    /// `TableQuery<&mut Self>` fail to compile.
+    #[doc(hidden)]
+    const READ_ONLY: bool = false;
 
     #[doc(hidden)]
     fn store(db: &Database) -> Self::Store;
@@ -74,11 +84,13 @@ pub struct TableStore(NonNull<TableRows>);
 
 // SAFETY: a table's rows are found through its index, reached only by
 // `TableRow::row` and `TableRow::row_mut` at one row, and walked in order.
+// Every archetype is accepted.
 unsafe impl<T: TableRow> RowStore for T {
     type Row<'a> = T::RowRef<'a>;
     type RowMut<'a> = T::RowMut<'a>;
     type Store = TableStore;
     type Slot = u32;
+    type Filter = ();
 
     const TARGET: Target = Target::TableRows(T::KEY);
 

@@ -1,7 +1,7 @@
 use std::mem::offset_of;
 
 use xecs::{
-    Catalog, DataType, Def, Id, Native, TYPE_KEYS, bind,
+    Catalog, DataType, Def, Id, Native, TYPE_KEYS, schema,
     shape::{Field, Kind},
 };
 
@@ -17,13 +17,13 @@ mod foreign {
     pub struct Wrapper(pub u32, pub u32);
 }
 
-bind! {
+schema! {
     namespace test::bind;
 
-    pub Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
-    pub Vec2 = glam::Vec2 { x: f32, y: f32 };
-    Transform = foreign::Transform { pos: Vec3, scale: f32, owner: Id };
-    Wrapper = foreign::Wrapper { 0: u32, #[alias(second)] 1: u32 };
+    pub type Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
+    pub type Vec2 = glam::Vec2 { x: f32, y: f32 };
+    type Transform = foreign::Transform { pos: Vec3, scale: f32, owner: Id };
+    type Wrapper = foreign::Wrapper { 0: u32, #[alias(second)] 1: u32 };
 }
 
 mod renamed {
@@ -34,10 +34,14 @@ mod renamed {
     }
 }
 
-bind! {
+schema! {
     namespace test::bind;
 
-    Point = renamed::Point { #[alias(left)] #[alias(across)] x: f32, y: f32 };
+    type Point = renamed::Point {
+        #[alias(left)] #[alias(across)]
+        x: f32,
+        y: f32
+    };
 }
 
 #[derive(Clone, Copy, Native)]

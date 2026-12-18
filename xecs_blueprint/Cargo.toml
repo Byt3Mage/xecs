@@ -2,7 +2,8 @@
 name = "xecs_blueprint"
 version = "0.1.0"
 edition = "2024"
-description = "The text form of xecs schemas and blueprints"
+description = "The blueprint compiler: xecs record text to a flat, resolved program"
 
 [dependencies]
 ahash = "0.8.12"
+hashbrown = "0.17.2"

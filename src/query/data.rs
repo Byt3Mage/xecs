@@ -3,10 +3,14 @@ use std::{marker::PhantomData, ptr::NonNull};
 use crate::{
     db::{
         Archetype, Component, ComponentTuple, Database, RelMut, RelRef, Relation, RowStore,
-        TableRow, TableRows,
+        TableRow, TableRows, assert_not_symmetric,
     },
     id::Id,
-    query::access::{Access, Match, Target},
+    query::{
+        self,
+        access::{Access, Match, Target},
+        filter::QueryFilter,
+    },
 };
 
 /// Data a query fetches for each matched row.
@@ -393,6 +397,111 @@ unsafe impl<T: TableRow> QueryData for Table<&mut T> {
     }
 }
 
+/// `D` fetched from each row's parent in `R`, the target of its edge: the
+/// row is skipped when the parent does not match `D`. Matches archetypes
+/// holding `R`'s edge, so roots need `Option<Up<R, D>>`. `R` has one target
+/// per source and forbids cycles, so a parent is never the row itself; `D`
+/// only reads, and may read what the query writes on its own rows. Under
+/// `Cascade<R>`, every parent is visited before its children.
+///
+/// Each row costs one id lookup on top of `D`, and `Up` has no slice form.
+///
+/// `R` must forbid cycles, and `D` only reads:
+///
+/// ```compile_fail
+/// # use xecs::{Database, Query, Up, schema};
+/// # schema! { namespace doc::up_cycles; component Pos: f32; relation Near { targets: one } }
+/// # let db = Database::new();
+/// let _ = Query::<Up<Near, &Pos>>::new(&db);
+/// ```
+///
+/// ```compile_fail
+/// # use xecs::{Database, Query, Up, schema};
+/// # schema! { namespace doc::up_write; component Pos: f32; relation ChildOf { hierarchy } }
+/// # let db = Database::new();
+/// let _ = Query::<Up<ChildOf, &mut Pos>>::new(&db);
+/// ```
+///
+/// A parent's read of a whole table or relation still conflicts with the
+/// query writing it:
+///
+/// ```compile_fail
+/// # use xecs::{Database, Query, Rel, Up, schema};
+/// # schema! { namespace doc::up_whole; relation ChildOf { hierarchy } relation Likes { payload: u32 } }
+/// # let db = Database::new();
+/// let _ = Query::<(Rel<&mut Likes>, Up<ChildOf, Rel<&Likes>>)>::new(&db);
+/// ```
+pub struct Up<R, D>(PhantomData<fn() -> (R, D)>);
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct UpFetch {
+    edges: NonNull<u8>,
+    /// The size of one edge.
+    stride: usize,
+    db: NonNull<Database>,
+}
+
+/// Fails compilation where `R` may lead a row back to itself, or gives a
+/// row more than one parent.
+const fn assert_tree<R: Relation>() {
+    assert!(
+        matches!(R::DEF.desc.targets, crate::db::Arity::One)
+            && matches!(R::DEF.desc.cycles, crate::db::Cycles::Forbidden)
+            && !R::DEF.desc.symmetric,
+        "`Up` takes a relation with one target per source that forbids cycles"
+    );
+}
+
+// SAFETY: reads `R`'s edge on the matched row, and `D` on its parent, which
+// is another row since `R` forbids cycles; `D` reports only reads.
+unsafe impl<R: Relation, D: ReadOnlyData> QueryData for Up<R, D> {
+    type Value<'a> = D::Value<'a>;
+    type State = u32;
+    type Fetch = UpFetch;
+
+    const ACCESS: Access = {
+        assert_tree::<R>();
+        Access::All(&[
+            Access::Read(Target::Component(R::KEY)),
+            Access::Neighbor(&D::ACCESS),
+        ])
+    };
+
+    const MATCH: Match = Match::Has(<R as ComponentTuple>::KEYS);
+
+    #[inline]
+    fn resolve(archetype: &Archetype) -> Option<Self::State> {
+        archetype.column_index(R::KEY.id())
+    }
+
+    #[inline(always)]
+    unsafe fn fetch(col: Self::State, db: &Database, archetype: &Archetype) -> Self::Fetch {
+        UpFetch {
+            edges: archetype.column_ptr(col),
+            stride: archetype.column(col).layout.size(),
+            db: NonNull::from(db),
+        }
+    }
+
+    #[inline(always)]
+    fn written(col: Self::State, _: &Database, archetype: &Archetype) -> u64 {
+        archetype.column(col).written()
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_row<'a>(fetch: Self::Fetch, row: usize) -> Option<Self::Value<'a>> {
+        // SAFETY: `row` is in bounds, and each edge starts with its target.
+        let parent = unsafe { fetch.edges.add(row * fetch.stride).cast::<Id>().read() };
+        // SAFETY: the database is alive and structurally unchanged for `'a`,
+        // and the caller holds `D`'s read access.
+        unsafe { query::fetch_one::<D>(fetch.db.as_ref(), parent) }.ok()
+    }
+}
+
+// SAFETY: only reads.
+unsafe impl<R: Relation, D: ReadOnlyData> ReadOnlyData for Up<R, D> {}
+
 /// Relation `R`, the same for every row: `Rel<&R>` reads it and `Rel<&mut R>`
 /// writes its payloads. Every archetype matches.
 pub struct Rel<T>(PhantomData<fn() -> T>);
@@ -442,7 +551,10 @@ unsafe impl<R: Relation> QueryData for Rel<&mut R> {
     type State = ();
     type Fetch = RelFetch;
 
-    const ACCESS: Access = Access::Write(Target::Relation(R::RELATION));
+    const ACCESS: Access = {
+        assert_not_symmetric::<R>();
+        Access::Write(Target::Relation(R::RELATION))
+    };
 
     #[inline]
     fn resolve(_: &Archetype) -> Option<Self::State> {
@@ -515,7 +627,13 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
     type Store = S;
     type Value<'a> = S::RowMut<'a>;
 
-    const ACCESS: Access = Access::Write(S::TARGET);
+    const ACCESS: Access = {
+        assert!(
+            !S::READ_ONLY,
+            "a symmetric relation's payloads are written with `set_payload`"
+        );
+        Access::Write(S::TARGET)
+    };
 
     #[inline(always)]
     fn begin(db: &Database) {
@@ -530,8 +648,10 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
 }
 
 /// The row of each matched row's id in store `S`: `Row<&S>` reads it and
-/// `Row<&mut S>` writes it. Every archetype matches; rows whose id has no
-/// row in `S` are skipped, and `Option<Row<_>>` keeps them as `None`.
+/// `Row<&mut S>` writes it. The archetypes the store's filter accepts match:
+/// every archetype for a table, and those holding the relation's tag for a
+/// relation with many targets per source. Rows whose id has no row in `S`
+/// are skipped, and `Option<Row<_>>` keeps them as `None`.
 ///
 /// Writing a table's rows conflicts with any other access to the table in
 /// the same query. Queries combined with disjoint matches reach different
@@ -576,6 +696,38 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
 ///     Query::<Table<&Threat>, Without<Enemy>>::new(&db),
 /// ));
 /// ```
+///
+/// A relation's rows follow the same rules:
+///
+/// ```
+/// # use xecs::{Database, Query, Row, Without, With, combine, schema};
+/// # schema! { namespace doc::rel_rows_ok; pub component Enemy; pub relation Sees { payload: u32 } }
+/// # let mut db = Database::new();
+/// let mut q = combine((
+///     Query::<Row<&mut Sees>, With<Enemy>>::new(&db),
+///     Query::<Row<&mut Sees>, Without<Enemy>>::new(&db),
+/// ));
+/// let (mut enemies, mut others) = q.run(&mut db).unwrap();
+/// enemies.each(|mut e| e.iter_mut().for_each(|(_, p)| *p += 1));
+/// others.each(|mut e| e.iter_mut().for_each(|(_, p)| *p += 2));
+/// ```
+///
+/// ```compile_fail
+/// # use xecs::{Database, Query, Rel, Row, schema};
+/// # schema! { namespace doc::rel_rows_whole; pub relation Sees { payload: u32 } }
+/// # let db = Database::new();
+/// let q = Query::<(Row<&mut Sees>, Rel<&Sees>)>::new(&db);
+/// ```
+///
+/// Relations with one target per source have no rows to join; `&R` reads
+/// each row's edge:
+///
+/// ```compile_fail
+/// # use xecs::{Database, Query, Row, schema};
+/// # schema! { namespace doc::rel_rows_one; pub relation Holds { targets: one } }
+/// # let db = Database::new();
+/// let q = Query::<Row<&Holds>>::new(&db);
+/// ```
 pub struct Row<A>(PhantomData<fn() -> A>);
 
 #[doc(hidden)]
@@ -594,17 +746,20 @@ impl<A: RowAccess> Clone for RowFetch<A> {
 impl<A: RowAccess> Copy for RowFetch<A> {}
 
 // SAFETY: reaches only the row of each matched row's id, as `A` reports.
-// Two matched rows never share an id, so they never share a row.
+// Two matched rows never share an id, so they never share a row. `resolve`
+// accepts exactly the archetypes the store's filter accepts, as `MATCH`
+// states.
 unsafe impl<A: RowAccess> QueryData for Row<A> {
     type Value<'a> = A::Value<'a>;
     type State = ();
     type Fetch = RowFetch<A>;
 
     const ACCESS: Access = A::ACCESS;
+    const MATCH: Match = <<A::Store as RowStore>::Filter as QueryFilter>::MATCH;
 
     #[inline]
-    fn resolve(_: &Archetype) -> Option<Self::State> {
-        Some(())
+    fn resolve(archetype: &Archetype) -> Option<Self::State> {
+        <<A::Store as RowStore>::Filter as QueryFilter>::matches(archetype).then_some(())
     }
 
     #[inline(always)]

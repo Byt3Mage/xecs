@@ -67,21 +67,29 @@ pub struct DatabaseMismatch {
 /// since the last.
 pub struct Query<D: QueryData, F: QueryFilter = ()> {
     db_id: u32,
-    /// Every matched archetype, with the state `D` resolved for it.
+    /// Every matched archetype, with the state `D` resolved for it, in the
+    /// order they were matched.
     matched: Vec<(ArchetypeId, D::State)>,
     /// For each checked archetype, its index in `matched` if it matched.
     slots: Vec<Option<u32>>,
+    /// When `F` is ordered, each matched archetype's order and index in
+    /// `matched`, sorted by order and, within one order, by index.
+    order: Vec<(u32, u32)>,
     marker: PhantomData<fn() -> F>,
 }
 
 impl<D: QueryData, F: QueryFilter> Query<D, F> {
     /// Creates an empty query for `db`.
     pub fn new(db: &Database) -> Self {
-        const { access::check(&D::ACCESS) };
+        const {
+            access::check(&D::ACCESS);
+            let _ = F::ORDERED;
+        };
         Self {
             db_id: db.db_id(),
             matched: vec![],
             slots: vec![],
+            order: vec![],
             marker: PhantomData,
         }
     }
@@ -104,6 +112,11 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
                 D::resolve(archetype).map(|state| {
                     let slot = self.matched.len() as u32;
                     self.matched.push((id, state));
+                    if F::ORDERED {
+                        let key = F::order(archetype);
+                        let at = self.order.partition_point(|&(k, _)| k <= key);
+                        self.order.insert(at, (key, slot));
+                    }
                     slot
                 })
             } else {
@@ -115,17 +128,33 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
         Ok(())
     }
 
+    /// Calls `f` with every matched archetype and its state, in the order
+    /// runs visit them.
+    #[inline(always)]
+    fn visit(&self, mut f: impl FnMut(ArchetypeId, D::State)) {
+        if F::ORDERED {
+            for &(_, i) in &self.order {
+                let (id, state) = self.matched[i as usize];
+                f(id, state);
+            }
+        } else {
+            for &(id, state) in &self.matched {
+                f(id, state);
+            }
+        }
+    }
+
     /// Calls `f` with the item of every matched row.
     ///
     /// # Safety
     /// The caller holds the access `D` reports for `'w`.
     unsafe fn run<'w>(&self, db: &'w Database, mut f: impl FnMut(D::Value<'w>)) {
-        for &(id, state) in &self.matched {
+        self.visit(|id, state| {
             let archetype = &db.archetypes[id];
             let len = archetype.num_rows() as usize;
 
             if len == 0 {
-                continue;
+                return;
             }
 
             // SAFETY: `state` was resolved for this archetype.
@@ -140,7 +169,7 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
                     f(value);
                 }
             }
-        }
+        });
     }
 
     /// Calls `f` with the slices of every non-empty matched archetype in
@@ -167,12 +196,12 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
         );
 
         let Tick(since) = since;
-        for &(id, state) in &self.matched {
+        self.visit(|id, state| {
             let archetype = &db.archetypes[id];
             let len = archetype.num_rows() as usize;
 
             if len == 0 {
-                continue;
+                return;
             }
 
             if since > 0 {
@@ -182,7 +211,7 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
                     .max(D::written(state, db, archetype));
 
                 if written < since {
-                    continue;
+                    return;
                 }
             }
 
@@ -191,7 +220,7 @@ impl<D: QueryData, F: QueryFilter> Query<D, F> {
             // - `len` is its row count
             // - caller holds `D`'s access
             f(unsafe { D::slice(D::fetch(state, db, archetype), len) });
-        }
+        });
     }
 
     /// The item of `id`.

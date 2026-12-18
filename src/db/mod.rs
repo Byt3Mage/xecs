@@ -24,14 +24,15 @@ use hashbrown::HashSet;
 pub(crate) use archetype::{Archetype, ArchetypeId, Archetypes, Transitions};
 pub(crate) use component::ComponentRecord;
 pub use component::{COMPONENT_KEYS, Component, ComponentDef, ComponentId, ComponentKey, DataOf};
-pub(crate) use relation::RelationRecord;
 pub use relation::{
-    Arity, Cycles, Edge, EdgeOf, EdgeShape, OnDelete, RELATION_KEYS, RelMut, RelRef, RelateError,
-    Relation, RelationDef, RelationDesc, RelationId, RelationKey,
+    Ancestors, Arity, Cycles, Descendants, Edge, EdgeOf, EdgeShape, EdgesMut, ListStore, OnDelete,
+    RELATION_KEYS, RelMut, RelRef, RelateError, Relation, RelationDef, RelationDesc, RelationId,
+    RelationKey,
 };
+pub(crate) use relation::{RelationRecord, assert_not_symmetric};
 pub use row_store::RowStore;
 pub use set::{ComponentTuple, SET_KEYS, SetDef, SetId, SetKey, Tag, ValuesOf};
-pub(crate) use set::{RowSource, Sets, Typed, assert_writable};
+pub(crate) use set::{RowSource, Sets, Typed, assert_writable, write_one};
 pub use signature::Signature;
 pub(crate) use table::TableRows;
 pub use table::{
@@ -538,6 +539,36 @@ impl Database {
         Ok(self.unrelate_def(R::RELATION.id(), def, src, tgt))
     }
 
+    /// Replaces the payload of the edge from `src` to `tgt` in `R`, on both
+    /// ends when `R` is symmetric. Returns whether there was one. No edge is
+    /// added or replaced, and cycles are not checked.
+    #[inline]
+    pub fn set_payload<R: Relation>(
+        &mut self,
+        src: Id,
+        tgt: Id,
+        payload: R::Payload,
+    ) -> Result<bool, NotAlive> {
+        self.ids.row(src)?;
+        let rel = R::RELATION.id();
+        let def = R::DEF;
+        let Some(e) = self.find_edge_mut(rel, def, src, tgt) else {
+            return Ok(false);
+        };
+        // SAFETY: `e` is an edge of `R`, an `Edge<R::Payload>`, and `self` is
+        // borrowed uniquely.
+        unsafe { e.cast::<Edge<R::Payload>>().as_mut().payload = payload };
+        if def.desc.symmetric && (src != tgt) {
+            let mirror = self
+                .find_edge_mut(rel, def, tgt, src)
+                .expect("both ends hold a symmetric edge");
+            // SAFETY: as above.
+            unsafe { mirror.cast::<Edge<R::Payload>>().as_mut().payload = payload };
+        }
+        self.relations[rel].stamp(self.tick);
+        Ok(true)
+    }
+
     /// Puts `row` into `id`'s row of its table, replacing any row `id` has
     /// there.
     #[inline]
@@ -753,9 +784,68 @@ impl<const N: usize> Reserved<'_, N> {
         };
     }
 
+    /// Creates the record of each of `slots` from its value of `values`,
+    /// which `write` writes, as the set `set`.
+    ///
+    /// # Safety
+    /// `set` is a set of this database, and `write` writes, for each
+    /// component of the set in field order, one value with
+    /// [`RowWriter::component`](crate::RowWriter::component), and nothing
+    /// else.
+    ///
+    /// # Panics
+    /// Panics if a slot is out of range or already filled, before any record
+    /// is created.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn __place<V, const K: usize>(
+        &mut self,
+        set: SetId,
+        slots: [usize; K],
+        values: &[V; K],
+        write: impl Fn(&V, &mut crate::RowWriter<'_>),
+    ) {
+        for (i, &slot) in slots.iter().enumerate() {
+            assert!(
+                !self.placed[slot] && !slots[..i].contains(&slot),
+                "slot {slot} is already filled"
+            );
+        }
+        let taken = slots.map(|slot| self.fill(slot));
+        let rows = values.iter().map(|value| Written {
+            value,
+            write: &write,
+        });
+        // SAFETY: each id is taken and unplaced, and each row writes the
+        // set's components in field order, as the caller states.
+        unsafe { self.db.place_many(set, &taken, rows) };
+    }
+
     /// Fills every slot left unfilled with a record with no components.
     #[inline]
     pub fn finish(self) {}
+}
+
+/// One row's value, written by a blueprint's writer.
+struct Written<'v, V, F> {
+    value: &'v V,
+    write: &'v F,
+}
+
+// SAFETY: `write` writes each component of the set with a column, in field
+// order, through `RowWriter::component`, as `Reserved::__place`'s caller
+// states.
+unsafe impl<V, F: Fn(&V, &mut crate::RowWriter<'_>)> RowSource for Written<'_, V, F> {
+    #[inline(always)]
+    unsafe fn write(self, data: &mut crate::memory::TableData, writes: &[u32], row: u32) {
+        let mut w = crate::RowWriter {
+            data,
+            writes,
+            next: 0,
+            row,
+        };
+        (self.write)(self.value, &mut w);
+    }
 }
 
 impl<const N: usize> Drop for Reserved<'_, N> {

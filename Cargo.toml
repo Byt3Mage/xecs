@@ -6,7 +6,7 @@ edition = "2024"
 description = "eXtended ecs"
 
 [lib]
-doctest = false
+doctest = true
 
 [lints.rust]
 unused_must_use = "deny"

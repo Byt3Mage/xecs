@@ -71,7 +71,7 @@ pub struct TableDef<'a> {
     /// The fields of a row, in order. A table without fields records only
     /// which ids it holds.
     pub fields: &'a [FieldDef],
-    pub db: RowStorage,
+    pub storage: RowStorage,
 }
 
 /// A table definition is not valid. `usize` values are field indices.
@@ -354,7 +354,7 @@ pub(crate) struct TableRows {
 impl TableRows {
     /// No rows, stored as `def` describes.
     pub(crate) fn new(def: TableDef<'_>) -> Self {
-        let columns: Box<[Column]> = match def.db {
+        let columns: Box<[Column]> = match def.storage {
             RowStorage::Columns => def
                 .fields
                 .iter()
@@ -428,7 +428,7 @@ impl TableRows {
 
         self.data.stamp_all(tick);
 
-        match def.db {
+        match def.storage {
             RowStorage::Rows => {
                 if def.row.size() != 0 {
                     // SAFETY: column 0 stores whole rows, and `row` is within
@@ -467,7 +467,7 @@ impl TableRows {
             return false;
         };
 
-        match def.db {
+        match def.storage {
             RowStorage::Rows => {
                 if def.row.size() != 0 {
                     // SAFETY: column 0 stores whole rows, and `row` is a row

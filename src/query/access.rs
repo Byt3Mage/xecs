@@ -10,6 +10,9 @@ pub enum Access {
     Read(Target),
     Write(Target),
     All(&'static [Access]),
+    /// What a term reads from a row other than the matched one, never the
+    /// matched row itself, such as its parent. It holds only reads.
+    Neighbor(&'static Access),
 }
 
 /// The data a term accesses.
@@ -25,6 +28,9 @@ pub enum Target {
     /// A whole relation: its edges, its payloads, and its component on every
     /// id.
     Relation(&'static RelationKey),
+    /// The edges of a relation joined with each matched row by its id: the
+    /// same data as the whole relation, but reached one id at a time.
+    RelationRows(&'static RelationKey),
 }
 
 impl Target {
@@ -33,7 +39,7 @@ impl Target {
         match self {
             Self::Component(k) => k.path(),
             Self::Table(k) | Self::TableRows(k) => k.path(),
-            Self::Relation(k) => k.path(),
+            Self::Relation(k) | Self::RelationRows(k) => k.path(),
         }
     }
 
@@ -41,14 +47,25 @@ impl Target {
     const fn table(self) -> Option<&'static TableKey> {
         match self {
             Self::Table(k) | Self::TableRows(k) => Some(k),
-            Self::Component(_) | Self::Relation(_) => None,
+            Self::Component(_) | Self::Relation(_) | Self::RelationRows(_) => None,
+        }
+    }
+
+    /// The relation the target reaches, if any.
+    const fn relation(self) -> Option<&'static RelationKey> {
+        match self {
+            Self::Relation(k) | Self::RelationRows(k) => Some(k),
+            Self::Component(_) | Self::Table(_) | Self::TableRows(_) => None,
         }
     }
 
     /// Whether the target is reached one matched row at a time, so two
     /// queries matching no archetype in common reach disjoint parts of it.
     const fn per_row(self) -> bool {
-        matches!(self, Self::Component(_) | Self::TableRows(_))
+        matches!(
+            self,
+            Self::Component(_) | Self::TableRows(_) | Self::RelationRows(_)
+        )
     }
 
     /// The component the target reaches, if any.
@@ -56,7 +73,7 @@ impl Target {
         match self {
             Self::Component(k) => Some(k),
             Self::Table(_) | Self::TableRows(_) => None,
-            Self::Relation(k) => Some(k.component()),
+            Self::Relation(k) | Self::RelationRows(k) => Some(k.component()),
         }
     }
 
@@ -64,12 +81,12 @@ impl Target {
         if let (Some(a), Some(b)) = (self.table(), other.table()) {
             return str_eq(a.path(), b.path());
         }
-        match (self, other) {
-            (Self::Relation(a), Self::Relation(b)) => str_eq(a.path(), b.path()),
-            _ => match (self.component(), other.component()) {
-                (Some(a), Some(b)) => str_eq(a.path(), b.path()),
-                _ => false,
-            },
+        if let (Some(a), Some(b)) = (self.relation(), other.relation()) {
+            return str_eq(a.path(), b.path());
+        }
+        match (self.component(), other.component()) {
+            (Some(a), Some(b)) => str_eq(a.path(), b.path()),
+            _ => false,
         }
     }
 }
@@ -100,7 +117,10 @@ pub struct Term {
 const MAX: usize = 64;
 
 /// Fails compilation of every instantiation where `access` writes a target
-/// that it also reads or writes elsewhere, reporting the target's path.
+/// that it also reads or writes elsewhere, reporting the target's path. A
+/// neighbor's read of a target reached one row at a time may share it with
+/// the matched row's write: the two are different rows, and one query yields
+/// one item at a time.
 pub(crate) const fn check(access: &Access) {
     let (leaves, len) = leaves(access);
 
@@ -108,11 +128,12 @@ pub(crate) const fn check(access: &Access) {
     while i < len {
         let mut j = i + 1;
         while j < len {
-            if let (Some((a, a_writes)), Some((b, b_writes))) = (leaves[i], leaves[j])
-                && (a_writes || b_writes)
-                && a.same(b)
+            if let (Some(a), Some(b)) = (leaves[i], leaves[j])
+                && (a.writes || b.writes)
+                && a.target.same(b.target)
+                && !((a.neighbor != b.neighbor) && a.target.per_row() && b.target.per_row())
             {
-                panic!("{}", a.path());
+                panic!("{}", a.target.path());
             }
             j += 1;
         }
@@ -139,7 +160,8 @@ pub(crate) const fn check_combined(terms: &[Term]) {
 
 /// Fails compilation where `a` and `b` access one target and either writes
 /// it, unless both reach it one matched row at a time and their matches are
-/// disjoint.
+/// disjoint. A neighbor's read reaches rows outside the matches, so
+/// disjoint matches never excuse it.
 const fn check_pair(a: &Term, b: &Term) {
     let (a_leaves, a_len) = leaves(&a.access);
     let (b_leaves, b_len) = leaves(&b.access);
@@ -149,12 +171,16 @@ const fn check_pair(a: &Term, b: &Term) {
     while i < a_len {
         let mut j = 0;
         while j < b_len {
-            if let (Some((x, x_writes)), Some((y, y_writes))) = (a_leaves[i], b_leaves[j])
-                && (x_writes || y_writes)
-                && x.same(y)
-                && !(disjoint && x.per_row() && y.per_row())
+            if let (Some(x), Some(y)) = (a_leaves[i], b_leaves[j])
+                && (x.writes || y.writes)
+                && x.target.same(y.target)
+                && !(disjoint
+                    && !x.neighbor
+                    && !y.neighbor
+                    && x.target.per_row()
+                    && y.target.per_row())
             {
-                panic!("{}", x.path());
+                panic!("{}", x.target.path());
             }
             j += 1;
         }
@@ -238,30 +264,52 @@ const fn flatten_match(m: &Match, c: &mut Components) {
         }
     }
 }
+/// One target an access reaches.
+#[derive(Clone, Copy)]
+struct Leaf {
+    target: Target,
+    writes: bool,
+    /// Whether it is reached on a row other than the matched one.
+    neighbor: bool,
+}
 
-/// Every target `access` reaches, with whether it is written, and how many.
-const fn leaves(access: &Access) -> ([Option<(Target, bool)>; MAX], usize) {
+/// Every target `access` reaches, and how many.
+const fn leaves(access: &Access) -> ([Option<Leaf>; MAX], usize) {
     let mut leaves = [None; MAX];
     let mut len = 0;
-    flatten(access, &mut leaves, &mut len);
+    flatten(access, false, &mut leaves, &mut len);
     (leaves, len)
 }
 
-/// Appends every target `access` reaches to `leaves`, with whether it is
-/// written.
-const fn flatten(access: &Access, leaves: &mut [Option<(Target, bool)>; MAX], len: &mut usize) {
-    let leaf = match *access {
+/// Appends every target `access` reaches to `leaves`, marked as a
+/// neighbor's when `neighbor` is set or `access` is under a neighbor.
+const fn flatten(
+    access: &Access,
+    neighbor: bool,
+    leaves: &mut [Option<Leaf>; MAX],
+    len: &mut usize,
+) {
+    let (target, writes) = match *access {
         Access::Nothing => return,
         Access::Read(target) => (target, false),
         Access::Write(target) => (target, true),
         Access::All(all) => {
             let mut i = 0;
             while i < all.len() {
-                flatten(&all[i], leaves, len);
+                flatten(&all[i], neighbor, leaves, len);
                 i += 1;
             }
             return;
         }
+        Access::Neighbor(inner) => {
+            flatten(inner, true, leaves, len);
+            return;
+        }
+    };
+    let leaf = Leaf {
+        target,
+        writes,
+        neighbor,
     };
 
     assert!(*len < MAX, "a query accesses too many targets");

@@ -57,6 +57,15 @@ pub struct RelationDesc {
     pub sources: Arity,
     pub cycles: Cycles,
     pub on_target_delete: OnDelete,
+    /// Each edge also runs the other way: both ends hold it, with the same
+    /// payload, and a record's sources are its edges' targets. `targets`
+    /// and `sources` are equal, and cycles are allowed.
+    pub symmetric: bool,
+    /// Each record's depth, the number of edges from it to its root, is part
+    /// of its archetype, so archetypes split by depth and run parents first
+    /// under `Cascade`. Each source has one target, cycles are forbidden, and
+    /// the relation is not symmetric.
+    pub hierarchy: bool,
 }
 
 /// What the database needs to store a relation.
@@ -214,6 +223,25 @@ impl RelationKey {
         component: &'static ComponentKey,
     ) -> Self {
         assert!(def.is_valid(), "an edge's size overflows");
+        assert!(
+            !def.desc.symmetric
+                || matches!(
+                    (def.desc.targets, def.desc.sources),
+                    (Arity::One, Arity::One) | (Arity::Many, Arity::Many)
+                ),
+            "a symmetric relation takes one arity for both ends"
+        );
+        assert!(
+            !def.desc.symmetric || matches!(def.desc.cycles, Cycles::Allowed),
+            "a symmetric relation allows cycles"
+        );
+        assert!(
+            !def.desc.hierarchy
+                || (matches!(def.desc.targets, Arity::One)
+                    && matches!(def.desc.cycles, Cycles::Forbidden)
+                    && !def.desc.symmetric),
+            "a hierarchy has one target per source, forbids cycles, and is not symmetric"
+        );
         Self {
             slot,
             path,
@@ -286,6 +314,79 @@ pub static RELATION_KEYS: [&'static RelationKey];
 /// target per source, the type is a component holding the source's
 /// [`Edge`]; with many, it is a tag marking that the source has edges.
 ///
+/// A symmetric relation's payloads are written only by `relate` and
+/// `set_payload`, which write both ends, and its sources are its edges'
+/// targets. Everything else that writes payloads, and `sources`, fails to
+/// compile for it:
+///
+/// ```compile_fail
+/// # use xecs::{Database, schema};
+/// # schema! { namespace doc::sym_relation_mut; pub relation Friends { symmetric: many, payload: u32 } }
+/// # let mut db = Database::new();
+/// let _ = db.relation_mut::<Friends>();
+/// ```
+///
+/// ```compile_fail
+/// # use xecs::{Database, Query, Rel, schema};
+/// # schema! { namespace doc::sym_rel_mut; pub relation Friends { symmetric: many, payload: u32 } }
+/// # let db = Database::new();
+/// let _ = Query::<Rel<&mut Friends>>::new(&db);
+/// ```
+///
+/// ```compile_fail
+/// # use xecs::{Database, Query, Row, schema};
+/// # schema! { namespace doc::sym_row_mut; pub relation Friends { symmetric: many, payload: u32 } }
+/// # let db = Database::new();
+/// let _ = Query::<Row<&mut Friends>>::new(&db);
+/// ```
+///
+/// ```compile_fail
+/// # use xecs::{Database, schema};
+/// # schema! { namespace doc::sym_sources; pub relation Friends { symmetric: many } }
+/// # let mut db = Database::new();
+/// # let a = db.insert_empty().unwrap();
+/// let _ = db.relation::<Friends>().sources(a);
+/// ```
+///
+/// A symmetric relation takes one arity for both ends, and allows cycles:
+///
+/// ```compile_fail
+/// # use xecs::schema;
+/// schema! { namespace doc::sym_arity; pub relation Friends { symmetric: one, targets: many } }
+/// ```
+///
+/// ```compile_fail
+/// # use xecs::schema;
+/// schema! { namespace doc::sym_cycles; pub relation Friends { symmetric: many, cycles: forbidden } }
+/// ```
+///
+/// Parents and children take one target per source; ancestors and
+/// descendants also take forbidden cycles; depth takes a hierarchy:
+///
+/// ```compile_fail
+/// # use xecs::{Database, schema};
+/// # schema! { namespace doc::parent_many; pub relation Likes {} }
+/// # let mut db = Database::new();
+/// # let a = db.insert_empty().unwrap();
+/// let _ = db.relation::<Likes>().parent(a);
+/// ```
+///
+/// ```compile_fail
+/// # use xecs::{Database, schema};
+/// # schema! { namespace doc::ancestors_cycles; pub relation Near { targets: one } }
+/// # let mut db = Database::new();
+/// # let a = db.insert_empty().unwrap();
+/// let _ = db.relation::<Near>().ancestors(a);
+/// ```
+///
+/// ```compile_fail
+/// # use xecs::{Database, schema};
+/// # schema! { namespace doc::depth_plain; pub relation Owns { targets: one, cycles: forbidden } }
+/// # let mut db = Database::new();
+/// # let a = db.insert_empty().unwrap();
+/// let _ = db.relation::<Owns>().depth(a);
+/// ```
+///
 /// # Safety
 /// - `DEF`'s payload layout is that of `Payload`.
 /// - `RELATION` is in `RELATION_KEYS`, with `DEF` as its definition and
@@ -313,7 +414,7 @@ pub enum RelateError {
 }
 
 /// The span of one id's list, in records.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Span {
     start: u32,
     len: u32,
@@ -321,11 +422,24 @@ struct Span {
     cap: u32,
 }
 
+/// One id's list: the id, and where its records lie in the block.
+#[derive(Debug, Clone, Copy)]
+struct ListRow {
+    id: Id,
+    span: Span,
+}
+
 /// One list of records per id, each contiguous, in one block. A record
 /// starts with an `Id`. A list's capacity is a power of two; freed spans are
 /// reused by lists of the same capacity.
+///
+/// Every id with a non-empty list has one row in `rows`, found through
+/// `index`; ids with an empty list have none. The order of rows is not
+/// specified.
 pub(crate) struct Lists {
-    spans: IdMap<Span>,
+    /// Each id's row in `rows`.
+    index: IdMap<u32>,
+    rows: Vec<ListRow>,
     record: RowLayout,
     block: RawBlock,
     /// Records `block` has capacity for.
@@ -353,7 +467,8 @@ impl Lists {
     fn new(record: Layout) -> Self {
         let record = RowLayout::new(record).expect("a record holds an id");
         Self {
-            spans: IdMap::default(),
+            index: IdMap::default(),
+            rows: Vec::new(),
             record,
             block: record.new_block(),
             cap: 0,
@@ -367,17 +482,50 @@ impl Lists {
     /// # Safety
     /// `slot` is within capacity.
     #[inline(always)]
-    unsafe fn at(&self, slot: u32) -> NonNull<u8> {
+    unsafe fn at_record(&self, slot: u32) -> NonNull<u8> {
         // SAFETY: forwarded from the caller.
         unsafe { self.block.row(self.record.size(), slot) }
+    }
+
+    /// The first record of `span`, dangling when it is empty, and how many
+    /// records it holds.
+    #[inline(always)]
+    fn records(&self, span: Span) -> (NonNull<u8>, usize) {
+        match span.len {
+            0 => (self.record.dangling_ptr(), 0),
+            // SAFETY: the span is within capacity.
+            len => (unsafe { self.at_record(span.start) }, len as usize),
+        }
+    }
+
+    /// The row of `id`'s list, if it has one.
+    #[inline(always)]
+    pub(crate) fn slot(&self, id: Id) -> Option<u32> {
+        self.index.get(id)
+    }
+
+    /// The records of the list at row `slot`: the first, and how many.
+    ///
+    /// # Safety
+    /// `slot` is a row.
+    #[inline(always)]
+    pub(crate) unsafe fn at(&self, slot: u32) -> (NonNull<u8>, usize) {
+        // SAFETY: the caller guarantees `slot` is a row.
+        let row = unsafe { self.rows.get_unchecked(slot as usize) };
+        self.records(row.span)
+    }
+
+    /// The id and row of every list.
+    #[inline]
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (Id, u32)> + '_ {
+        self.rows.iter().zip(0..).map(|(row, slot)| (row.id, slot))
     }
 
     /// `id`'s records: the first, and how many. Dangling when there are none.
     #[inline]
     fn get(&self, id: Id) -> (NonNull<u8>, usize) {
-        match self.spans.get(id) {
-            // SAFETY: the span is within capacity.
-            Some(s) => (unsafe { self.at(s.start) }, s.len as usize),
+        match self.index.get(id) {
+            Some(slot) => self.records(self.rows[slot as usize].span),
             None => (self.record.dangling_ptr(), 0),
         }
     }
@@ -385,7 +533,7 @@ impl Lists {
     /// How many records `id` has.
     #[inline]
     fn len(&self, id: Id) -> usize {
-        self.spans.get(id).map_or(0, |s| s.len as usize)
+        self.get(id).1
     }
 
     /// The ids starting `id`'s records.
@@ -431,17 +579,35 @@ impl Lists {
         self.free[class].push(start);
     }
 
+    /// Removes the row at `slot`, whose span is already freed, moving the
+    /// last row into its place.
+    fn remove_row(&mut self, slot: u32) {
+        let row = self.rows.swap_remove(slot as usize);
+        self.index.remove(row.id.index);
+        if let Some(moved) = self.rows.get(slot as usize) {
+            self.index.insert(moved.id, slot);
+        }
+    }
+
     /// Appends a record to `id`'s list. Returns it, uninitialized.
     fn push(&mut self, id: Id) -> NonNull<u8> {
-        let mut span = match self.spans.get(id) {
-            Some(s) => s,
-            None => Span {
-                start: self.alloc(0),
-                len: 0,
-                cap: 1,
-            },
+        let slot = match self.index.get(id) {
+            Some(slot) => slot,
+            None => {
+                // One row per id index, and indices are `u32`s.
+                let slot = self.rows.len() as u32;
+                let span = Span {
+                    start: self.alloc(0),
+                    len: 0,
+                    cap: 1,
+                };
+                self.rows.push(ListRow { id, span });
+                self.index.insert(id, slot);
+                slot
+            }
         };
 
+        let mut span = self.rows[slot as usize].span;
         if span.len == span.cap {
             let start = self.alloc((span.cap.trailing_zeros() + 1) as usize);
             // SAFETY: both spans are within capacity.
@@ -457,47 +623,48 @@ impl Lists {
             };
         }
 
-        let slot = span.start + span.len;
+        let record = span.start + span.len;
         span.len += 1;
-        self.spans.insert(id, span);
-        // SAFETY: `slot` is within capacity.
-        unsafe { self.at(slot) }
+        self.rows[slot as usize].span = span;
+        // SAFETY: `record` is within capacity.
+        unsafe { self.at_record(record) }
     }
 
     /// Removes `id`'s record starting with `item`, keeping the others in
     /// order. Returns whether there was one.
     fn remove(&mut self, id: Id, item: Id) -> bool {
-        let Some(mut span) = self.spans.get(id) else {
+        let Some(slot) = self.index.get(id) else {
             return false;
         };
         let Some(i) = self.ids(id).position(|x| x == item) else {
             return false;
         };
 
-        let slot = span.start + (i as u32);
+        let mut span = self.rows[slot as usize].span;
+        let record = span.start + (i as u32);
         let end = span.start + span.len;
         // SAFETY: the records moved are within the span.
         unsafe {
             self.block
-                .shift(self.record.size(), slot + 1, slot, end - slot - 1)
+                .shift(self.record.size(), record + 1, record, end - record - 1)
         };
 
         span.len -= 1;
-        match span.len {
-            0 => {
-                self.release(span.start, span.cap);
-                self.spans.remove(id.index);
-            }
-            _ => self.spans.insert(id, span),
+        if span.len == 0 {
+            self.release(span.start, span.cap);
+            self.remove_row(slot);
+        } else {
+            self.rows[slot as usize].span = span;
         }
         true
     }
 
     /// Removes `id`'s list.
     fn clear(&mut self, id: Id) {
-        if let Some(span) = self.spans.get(id) {
+        if let Some(slot) = self.index.get(id) {
+            let span = self.rows[slot as usize].span;
             self.release(span.start, span.cap);
-            self.spans.remove(id.index);
+            self.remove_row(slot);
         }
     }
 }
@@ -584,6 +751,14 @@ impl Database {
         self.ids.row(src)?;
         self.ids.row(tgt)?;
 
+        if def.desc.symmetric {
+            // SAFETY: forwarded from the caller; both ids are live.
+            unsafe { self.relate_symmetric(rel, def, src, tgt, payload) }
+            self.ids.mark(src, EntryFlags::IN_RELATIONS)?;
+            self.ids.mark(tgt, EntryFlags::IN_RELATIONS)?;
+            return Ok(());
+        }
+
         if (def.desc.cycles == Cycles::Forbidden)
             && ((src == tgt) || self.reaches(rel, def, tgt, src))
         {
@@ -609,8 +784,13 @@ impl Database {
             self.unrelate_def(rel, def, old, tgt);
         }
 
-        // SAFETY: `src` is live, and `payload` is as the caller states.
-        unsafe { self.add_edge(rel, def, src, tgt, payload) };
+        if def.desc.hierarchy {
+            // SAFETY: `src` is live, and `payload` is as the caller states.
+            unsafe { self.add_hierarchy_edge(rel, def, src, tgt, payload) };
+        } else {
+            // SAFETY: `src` is live, and `payload` is as the caller states.
+            unsafe { self.add_edge(rel, def, src, tgt, payload) };
+        }
         // SAFETY: the reverse lists hold ids.
         unsafe {
             self.relations[rel]
@@ -625,8 +805,78 @@ impl Database {
         Ok(())
     }
 
+    /// Relates `a` and `b` in the symmetric relation `rel`, with the payload
+    /// at `payload`: both ends hold the edge, with the same payload. With one
+    /// edge per record, each end's other edge is removed from both of its
+    /// ends. A record related to itself holds the edge once.
+    ///
+    /// # Safety
+    /// `def` is `rel`'s definition, which is symmetric, `a` and `b` are live,
+    /// and `payload` points to one valid payload value.
+    #[inline(always)]
+    unsafe fn relate_symmetric(
+        &mut self,
+        rel: RelationId,
+        def: RelationDef,
+        a: Id,
+        b: Id,
+        payload: *const u8,
+    ) {
+        let edge = def.edge();
+        self.relations[rel].stamp(self.tick);
+
+        if let Some(e) = self.find_edge_mut(rel, def, a, b) {
+            // SAFETY: `e` is an edge, and `payload` is as the caller states.
+            unsafe { edge.write_payload(e, payload) };
+            if a != b {
+                let mirror = self
+                    .find_edge_mut(rel, def, b, a)
+                    .expect("both ends hold a symmetric edge");
+                // SAFETY: as above.
+                unsafe { edge.write_payload(mirror, payload) };
+            }
+            return;
+        }
+
+        if def.desc.targets == Arity::One {
+            if let Some(old) = self.target_of(rel, a)
+                && (old != a)
+            {
+                self.remove_edge(rel, def, old, a);
+            }
+            if let Some(old) = self.target_of(rel, b)
+                && (old != b)
+            {
+                self.remove_edge(rel, def, old, b);
+            }
+        }
+
+        // SAFETY: both ids are live, and `payload` is as the caller states.
+        unsafe { self.add_edge(rel, def, a, b, payload) };
+        if a != b {
+            // SAFETY: as above.
+            unsafe { self.add_edge(rel, def, b, a, payload) };
+        }
+    }
+
+    /// Removes the edge between `a` and `b` in the symmetric relation `rel`
+    /// from both ends. Returns whether there was one.
+    ///
+    /// `def` is `rel`'s definition, which is symmetric.
+    fn unrelate_symmetric(&mut self, rel: RelationId, def: RelationDef, a: Id, b: Id) -> bool {
+        if self.find_edge(rel, def, a, b).is_none() {
+            return false;
+        }
+        self.remove_edge(rel, def, a, b);
+        if a != b {
+            self.remove_edge(rel, def, b, a);
+        }
+        self.relations[rel].stamp(self.tick);
+        true
+    }
+
     /// Removes the edge from `src` to `tgt` in `rel`. Returns whether there
-    /// was one.
+    /// was one. In a symmetric relation, both ends lose it.
     ///
     /// `def` is `rel`'s definition.
     #[inline(always)]
@@ -637,9 +887,14 @@ impl Database {
         src: Id,
         tgt: Id,
     ) -> bool {
+        if def.desc.symmetric {
+            return self.unrelate_symmetric(rel, def, src, tgt);
+        }
+
         if self.find_edge(rel, def, src, tgt).is_none() {
             return false;
         }
+
         self.remove_edge(rel, def, src, tgt);
         let record = &mut self.relations[rel];
         record.reverse.remove(tgt, src);
@@ -841,7 +1096,8 @@ impl Database {
     fn remove_edge(&mut self, rel: RelationId, def: RelationDef, src: Id, tgt: Id) {
         let Ok(r) = self.ids.row(src) else { return };
         let record = &mut self.relations[rel];
-        let set = self.components[record.component].single;
+        let component = record.component;
+        let set = self.components[component].single;
 
         let last = match def.desc.targets {
             Arity::One => true,
@@ -851,12 +1107,132 @@ impl Database {
             }
         };
         if last {
+            // A record leaving a hierarchy becomes a root, at depth 0, and
+            // its descendants rise by its old depth.
+            let depth = self.archetypes[r.archetype].depth(component);
             self.remove_at(r, set);
+            if def.desc.hierarchy {
+                self.shift_descendants(rel, src, -i64::from(depth));
+            }
+        }
+    }
+
+    /// Adds the edge from `src` to `tgt` in the hierarchy `rel`, replacing
+    /// `src`'s edge, and moves `src` to its parent's depth plus one, and its
+    /// descendants with it.
+    ///
+    /// # Safety
+    /// `def` is `rel`'s definition, which is a hierarchy, `src` is live, and
+    /// `payload` points to one valid payload value.
+    unsafe fn add_hierarchy_edge(
+        &mut self,
+        rel: RelationId,
+        def: RelationDef,
+        src: Id,
+        tgt: Id,
+        payload: *const u8,
+    ) {
+        let component = self.relations[rel].component;
+        let r = self.ids.row(src).expect("`src` is live");
+        let old = self.archetypes[r.archetype].depth(component);
+        let depth = self.depth_of(component, tgt) + 1;
+        let member = self.archetypes[r.archetype].has_component(component);
+        let value = EdgeValue {
+            edge: def.edge(),
+            target: tgt,
+            payload,
+        };
+
+        let Self {
+            ids,
+            components,
+            sets,
+            archetypes,
+            transitions,
+            tick,
+            ..
+        } = self;
+        let set = components[component].single;
+        if member {
+            // A member moves whole to its new depth, then takes its new edge
+            // in place.
+            let mut r = r;
+            if depth != old {
+                let t = transitions.depth(r.archetype, set, depth, archetypes, sets, components);
+                // SAFETY: `r` is live, and `t` was built for its archetype and
+                // writes nothing.
+                unsafe { archetypes.insert_row(ids, r, t, (), *tick) };
+                r = ids.row(src).expect("`src` is live");
+            }
+            let t = transitions.insert(r.archetype, set, archetypes, sets, components);
+            // SAFETY: `r` is live, `t` was built for its archetype and the
+            // set holding only the edge, which `value` writes.
+            unsafe { archetypes.insert_row(ids, r, t, value, *tick) };
+        } else {
+            let t = transitions.depth(r.archetype, set, depth, archetypes, sets, components);
+            // SAFETY: `r` is live, and `t` was built for its archetype and
+            // writes the edge, which `value` holds.
+            unsafe { archetypes.insert_row(ids, r, t, value, *tick) };
+        }
+
+        if depth != old {
+            self.shift_descendants(rel, src, i64::from(depth) - i64::from(old));
+        }
+    }
+
+    /// Moves every descendant of `id` in the hierarchy `rel` by `delta`
+    /// levels, parents first, keeping their edges.
+    fn shift_descendants(&mut self, rel: RelationId, id: Id, delta: i64) {
+        let component = self.relations[rel].component;
+        let mut queue = mem::take(&mut self.scratch.stack);
+        queue.extend_from_slice(self.sources(rel, id));
+
+        let mut next = 0;
+        while next < queue.len() {
+            let x = queue[next];
+            next += 1;
+            let (first, len) = self.relations[rel].reverse.get(x);
+            // SAFETY: the reverse lists hold `len` ids from `first`.
+            queue.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(first.cast().as_ptr(), len)
+            });
+
+            let r = self.ids.row(x).expect("a descendant is live");
+            let depth = i64::from(self.archetypes[r.archetype].depth(component)) + delta;
+            let depth = u32::try_from(depth).expect("a descendant's depth stays at least 1");
+            let Self {
+                ids,
+                components,
+                sets,
+                archetypes,
+                transitions,
+                tick,
+                ..
+            } = self;
+            let set = components[component].single;
+            let t = transitions.depth(r.archetype, set, depth, archetypes, sets, components);
+            // SAFETY: `r` is live, and `t` was built for its archetype and
+            // writes nothing.
+            unsafe { archetypes.insert_row(ids, r, t, (), *tick) };
+        }
+
+        queue.clear();
+        self.scratch.stack = queue;
+    }
+
+    /// `id`'s depth in the hierarchy whose edge component is `edge`: 0 when
+    /// it is a root or not live.
+    #[inline]
+    pub(crate) fn depth_of(&self, edge: ComponentId, id: Id) -> u32 {
+        match self.ids.row(id) {
+            Ok(r) => self.archetypes[r.archetype].depth(edge),
+            Err(_) => 0,
         }
     }
 
     /// Removes every edge from and to `id`, which is live and about to be
-    /// deleted. Sources deleted with their target are pushed to `doomed`.
+    /// deleted. Sources deleted with their target are pushed to `doomed`; in a
+    /// symmetric relation, those are the other ends of `id`'s edges.
     pub(crate) fn clear_edges(&mut self, id: Id, doomed: &mut Vec<Id>) {
         let mut ids = mem::take(&mut self.scratch.ids);
 
@@ -869,18 +1245,26 @@ impl Database {
             // SAFETY: each of the `len` edges starts with its target.
             ids.extend((0..len).map(|i| unsafe { first.add(i * size).cast::<Id>().read() }));
             let record = &mut self.relations[rel];
-            for &t in &ids {
-                record.reverse.remove(t, id);
-            }
             record.forward.clear(id);
 
-            ids.clear();
-            ids.extend_from_slice(self.sources(rel, id));
-            let record = &mut self.relations[rel];
-            record.reverse.clear(id);
-            if (len > 0) || !ids.is_empty() {
-                record.stamp(self.tick);
+            if def.desc.symmetric {
+                ids.retain(|&t| t != id);
+                if len > 0 {
+                    record.stamp(self.tick);
+                }
+            } else {
+                for &t in &ids {
+                    record.reverse.remove(t, id);
+                }
+                ids.clear();
+                ids.extend_from_slice(self.sources(rel, id));
+                let record = &mut self.relations[rel];
+                record.reverse.clear(id);
+                if (len > 0) || !ids.is_empty() {
+                    record.stamp(self.tick);
+                }
             }
+
             match def.desc.on_target_delete {
                 OnDelete::Remove => {
                     for &s in &ids {
@@ -905,9 +1289,52 @@ impl Database {
     /// Relation `R`, with writable payloads.
     #[inline]
     pub fn relation_mut<R: Relation>(&mut self) -> RelMut<'_, R> {
+        const { assert_not_symmetric::<R>() };
         // SAFETY: `self` is borrowed uniquely for as long as the result.
         unsafe { RelMut::new(self) }
     }
+}
+
+/// Fails compilation where `R` is symmetric, whose payloads are written only
+/// whole, to both ends, by `relate` and `set_payload`.
+pub(crate) const fn assert_not_symmetric<R: Relation>() {
+    assert!(
+        !R::DEF.desc.symmetric,
+        "a symmetric relation's payloads are written with `set_payload`"
+    );
+}
+
+/// Fails compilation where `R` gives a record more than one parent: with
+/// many targets per source, or symmetric.
+const fn assert_parented<R: Relation>() {
+    assert!(
+        matches!(R::DEF.desc.targets, Arity::One) && !R::DEF.desc.symmetric,
+        "parents and children take a relation with one target per source that is not symmetric"
+    );
+}
+
+/// Fails compilation where following `R`'s parents may never end: with more
+/// than one parent per record, or with cycles allowed.
+const fn assert_acyclic<R: Relation>() {
+    assert_parented::<R>();
+    assert!(
+        matches!(R::DEF.desc.cycles, Cycles::Forbidden),
+        "ancestors and descendants take a relation that forbids cycles"
+    );
+}
+
+/// Fails compilation where `R` is not a hierarchy.
+const fn assert_hierarchy<R: Relation>() {
+    assert!(R::DEF.desc.hierarchy, "depth takes a hierarchy");
+}
+
+/// Fails compilation where `R` is symmetric, whose sources are its edges'
+/// targets.
+const fn assert_has_sources<R: Relation>() {
+    assert!(
+        !R::DEF.desc.symmetric,
+        "a symmetric relation's sources are its edges' targets; use `edges`"
+    );
 }
 
 /// Relation `R`, read-only.
@@ -951,6 +1378,7 @@ impl<'a, R: Relation> RelRef<'a, R> {
     /// The sources of `id`'s incoming edges, in the order they were added.
     #[inline]
     pub fn sources(&self, id: Id) -> &'a [Id] {
+        const { assert_has_sources::<R>() };
         self.db.sources(self.rel, id)
     }
 
@@ -962,6 +1390,92 @@ impl<'a, R: Relation> RelRef<'a, R> {
         // SAFETY: the edge is an `Edge<R::Payload>`, and nothing writes it
         // while `'a` lasts.
         Some(unsafe { &e.cast::<Edge<R::Payload>>().as_ref().payload })
+    }
+
+    /// `id`'s parent: the target of its edge. `R` has one target per source
+    /// and is not symmetric.
+    #[inline]
+    pub fn parent(&self, id: Id) -> Option<Id> {
+        const { assert_parented::<R>() };
+        self.edges(id).first().map(Edge::target)
+    }
+
+    /// `id`'s children: the sources of its incoming edges, in the order they
+    /// were added. `R` has one target per source and is not symmetric.
+    #[inline]
+    pub fn children(&self, id: Id) -> &'a [Id] {
+        const { assert_parented::<R>() };
+        self.db.sources(self.rel, id)
+    }
+
+    /// `id`'s parent, its parent's parent, and so on to its root. `R` has one
+    /// target per source, is not symmetric, and forbids cycles.
+    #[inline]
+    pub fn ancestors(&self, id: Id) -> Ancestors<'a, R> {
+        const { assert_acyclic::<R>() };
+        Ancestors {
+            rel: *self,
+            at: self.parent(id),
+        }
+    }
+
+    /// `id`'s descendants, breadth first, so each comes after its parent.
+    /// `R` has one target per source, is not symmetric, and forbids cycles.
+    #[inline]
+    pub fn descendants(&self, id: Id) -> Descendants<'a, R> {
+        const { assert_acyclic::<R>() };
+        Descendants {
+            rel: *self,
+            queue: self.children(id).to_vec(),
+            next: 0,
+        }
+    }
+
+    /// `id`'s depth: how many edges lead from it to its root, 0 for a root.
+    /// `None` when `id` is not live. `R` is a hierarchy.
+    #[inline]
+    pub fn depth(&self, id: Id) -> Option<u32> {
+        const { assert_hierarchy::<R>() };
+        let r = self.db.ids.row(id).ok()?;
+        let edge = self.db.relations[self.rel].component;
+        Some(self.db.archetypes[r.archetype].depth(edge))
+    }
+}
+
+/// A record's ancestors in `R`, nearest first.
+pub struct Ancestors<'a, R> {
+    rel: RelRef<'a, R>,
+    at: Option<Id>,
+}
+
+impl<R: Relation> Iterator for Ancestors<'_, R> {
+    type Item = Id;
+
+    #[inline]
+    fn next(&mut self) -> Option<Id> {
+        let at = self.at?;
+        self.at = self.rel.parent(at);
+        Some(at)
+    }
+}
+
+/// A record's descendants in `R`, breadth first.
+pub struct Descendants<'a, R> {
+    rel: RelRef<'a, R>,
+    /// Descendants found so far; those from `next` on are still to yield.
+    queue: Vec<Id>,
+    next: usize,
+}
+
+impl<R: Relation> Iterator for Descendants<'_, R> {
+    type Item = Id;
+
+    #[inline]
+    fn next(&mut self) -> Option<Id> {
+        let at = *self.queue.get(self.next)?;
+        self.next += 1;
+        self.queue.extend_from_slice(self.rel.children(at));
+        Some(at)
     }
 }
 
@@ -989,6 +1503,8 @@ impl<'a, R: Relation> RelMut<'a, R> {
     }
 
     /// The sources of `id`'s incoming edges, in the order they were added.
+    /// `R` is not symmetric; a symmetric relation's sources are its edges'
+    /// targets.
     #[inline]
     pub fn sources(&self, id: Id) -> &[Id] {
         self.inner.sources(id)
@@ -1000,6 +1516,36 @@ impl<'a, R: Relation> RelMut<'a, R> {
         self.inner.payload(src, tgt)
     }
 
+    /// `id`'s parent, as [`RelRef::parent`].
+    #[inline]
+    pub fn parent(&self, id: Id) -> Option<Id> {
+        self.inner.parent(id)
+    }
+
+    /// `id`'s children, as [`RelRef::children`].
+    #[inline]
+    pub fn children(&self, id: Id) -> &[Id] {
+        self.inner.children(id)
+    }
+
+    /// `id`'s ancestors, as [`RelRef::ancestors`].
+    #[inline]
+    pub fn ancestors(&self, id: Id) -> Ancestors<'_, R> {
+        self.inner.ancestors(id)
+    }
+
+    /// `id`'s descendants, as [`RelRef::descendants`].
+    #[inline]
+    pub fn descendants(&self, id: Id) -> Descendants<'_, R> {
+        self.inner.descendants(id)
+    }
+
+    /// `id`'s depth, as [`RelRef::depth`].
+    #[inline]
+    pub fn depth(&self, id: Id) -> Option<u32> {
+        self.inner.depth(id)
+    }
+
     /// The payload of the edge from `src` to `tgt`, writable.
     #[inline]
     pub fn payload_mut(&mut self, src: Id, tgt: Id) -> Option<&mut R::Payload> {
@@ -1008,5 +1554,129 @@ impl<'a, R: Relation> RelMut<'a, R> {
         // SAFETY: the edge is an `Edge<R::Payload>`, nothing else accesses it,
         // and `self` is borrowed uniquely while the payload lives.
         Some(unsafe { &mut e.cast::<Edge<R::Payload>>().as_mut().payload })
+    }
+}
+
+/// The edges of one source in a relation with many targets per source,
+/// with writable payloads. Targets are read-only, since relating alone
+/// writes them.
+pub struct EdgesMut<'a, P> {
+    edges: &'a mut [Edge<P>],
+}
+
+impl<'a, P> EdgesMut<'a, P> {
+    /// The edges, in the order they were added.
+    #[inline]
+    pub fn edges(&self) -> &[Edge<P>] {
+        self.edges
+    }
+
+    /// How many edges there are.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Whether there are no edges.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
+    /// The payload of the edge to `tgt`, writable.
+    #[inline]
+    pub fn payload_mut(&mut self, tgt: Id) -> Option<&mut P> {
+        self.edges
+            .iter_mut()
+            .find(|e| e.target == tgt)
+            .map(|e| &mut e.payload)
+    }
+
+    /// Each edge's target and writable payload, in the order they were
+    /// added.
+    #[inline]
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (Id, &mut P)> {
+        self.edges.iter_mut().map(|e| (e.target, &mut e.payload))
+    }
+}
+
+/// The forward lists of a relation with many targets per source, held by
+/// one query run. Each row is a source with edges.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ListStore(NonNull<Lists>);
+
+impl ListStore {
+    /// The forward lists of `R`, which has many targets per source.
+    #[inline(always)]
+    pub fn of<R: Relation>(db: &Database) -> Self {
+        const { assert!(matches!(R::DEF.desc.targets, Arity::Many)) };
+        Self(NonNull::from(&db.relations[R::RELATION.id()].forward))
+    }
+
+    /// The tick of the last write to `R`.
+    #[inline(always)]
+    pub fn written<R: Relation>(db: &Database) -> u64 {
+        db.relations[R::RELATION.id()].written()
+    }
+
+    /// Records a write to `R` at the database's tick.
+    #[inline(always)]
+    pub fn stamp<R: Relation>(db: &Database) {
+        db.relations[R::RELATION.id()].stamp(db.tick);
+    }
+
+    /// The row of `id`'s edges.
+    ///
+    /// # Safety
+    /// The lists are valid.
+    #[inline(always)]
+    pub unsafe fn find(self, id: Id) -> Option<u32> {
+        // SAFETY: the caller guarantees the lists are valid.
+        unsafe { self.0.as_ref() }.slot(id)
+    }
+
+    /// The edges at row `slot`.
+    ///
+    /// # Safety
+    /// The lists are valid for `'a` and unchanged while it lasts, `slot` is
+    /// one of their rows, and their records are `Edge<P>`s.
+    #[inline(always)]
+    pub unsafe fn edges<'a, P>(self, slot: u32) -> &'a [Edge<P>] {
+        // SAFETY: the caller guarantees the lists are valid and `slot` is a
+        // row.
+        let (first, len) = unsafe { self.0.as_ref().at(slot) };
+        // SAFETY: the row's records are `len` contiguous `Edge<P>`s, valid
+        // for `'a`.
+        unsafe { std::slice::from_raw_parts(first.cast().as_ptr(), len) }
+    }
+
+    /// The edges at row `slot`, with writable payloads.
+    ///
+    /// # Safety
+    /// As [`ListStore::edges`], and nothing else accesses the row's edges
+    /// while the result lives.
+    #[inline(always)]
+    pub unsafe fn edges_mut<'a, P>(self, slot: u32) -> EdgesMut<'a, P> {
+        // SAFETY: the caller guarantees the lists are valid and `slot` is a
+        // row.
+        let (first, len) = unsafe { self.0.as_ref().at(slot) };
+        EdgesMut {
+            // SAFETY: the row's records are `len` contiguous `Edge<P>`s,
+            // valid for `'a`, and the caller guarantees exclusive access.
+            edges: unsafe { std::slice::from_raw_parts_mut(first.cast().as_ptr(), len) },
+        }
+    }
+
+    /// Calls `f` with the source and row of every row.
+    ///
+    /// # Safety
+    /// The lists are valid, and `f` adds or removes no rows.
+    #[inline(always)]
+    pub unsafe fn for_each(self, mut f: impl FnMut(Id, u32)) {
+        // SAFETY: the caller guarantees the lists are valid and unchanged.
+        for (id, slot) in unsafe { self.0.as_ref() }.rows() {
+            f(id, slot);
+        }
     }
 }

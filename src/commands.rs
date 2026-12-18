@@ -180,6 +180,13 @@ impl Commands<'_> {
         // SAFETY: `unrelate::<R>` reads its payload as an `Id`.
         unsafe { self.buf.push(apply::unrelate::<R>, src, tgt) };
     }
+
+    /// Records replacing the payload of the edge from `src` to `tgt` in `R`.
+    #[inline]
+    pub fn set_payload<R: Relation>(&mut self, src: Id, tgt: Id, payload: R::Payload) {
+        // SAFETY: `set_payload::<R>` reads its payload as `(Id, R::Payload)`.
+        unsafe { self.buf.push(apply::set_payload::<R>, src, (tgt, payload)) };
+    }
 }
 
 /// The apply function of each command. Each reads its payload unaligned.
@@ -241,5 +248,17 @@ mod apply {
         // SAFETY: forwarded from the caller.
         let tgt = unsafe { payload.cast::<Id>().read_unaligned() };
         db.unrelate::<R>(src, tgt).is_ok()
+    }
+
+    /// # Safety
+    /// `payload` points to an `(Id, R::Payload)`.
+    pub(super) unsafe fn set_payload<R: Relation>(
+        db: &mut Database,
+        src: Id,
+        payload: *const u8,
+    ) -> bool {
+        // SAFETY: forwarded from the caller.
+        let (tgt, payload) = unsafe { payload.cast::<(Id, R::Payload)>().read_unaligned() };
+        db.set_payload::<R>(src, tgt, payload).is_ok()
     }
 }

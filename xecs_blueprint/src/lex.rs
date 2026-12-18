@@ -1,40 +1,32 @@
-use crate::{Error, Span};
+use crate::{
+    Error, Span,
+    symbols::{Symbol, Symbols},
+};
 
+/// A token's kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kw {
-    Namespace,
+pub(crate) enum Tok {
+    Ident,
+    Int,
+    Float,
+    /// A string without holes.
+    Str,
+    RawStr,
+    /// A string's text up to and including its first hole's `{`.
+    FmtHead,
+    /// A hole's end, `:spec}` or `}`, then text up to and including the
+    /// next hole's `{`.
+    FmtMid,
+    /// A hole's end, then text up to and including the closing `"`.
+    FmtTail,
     Use,
-    Component,
-    Relation,
-    Table,
-    Struct,
-    Enum,
     Template,
     For,
     In,
     Super,
     True,
     False,
-}
-
-const KEYWORDS: [(&str, Kw); 13] = [
-    ("namespace", Kw::Namespace),
-    ("use", Kw::Use),
-    ("component", Kw::Component),
-    ("relation", Kw::Relation),
-    ("table", Kw::Table),
-    ("struct", Kw::Struct),
-    ("enum", Kw::Enum),
-    ("template", Kw::Template),
-    ("for", Kw::For),
-    ("in", Kw::In),
-    ("super", Kw::Super),
-    ("true", Kw::True),
-    ("false", Kw::False),
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum P {
+    As,
     ColonColon,
     Colon,
     Comma,
@@ -48,9 +40,7 @@ pub(crate) enum P {
     RBracket,
     LBrace,
     RBrace,
-    Lt,
-    Gt,
-    Hash,
+    Bang,
     Dollar,
     Eq,
     Plus,
@@ -58,270 +48,402 @@ pub(crate) enum P {
     Star,
     Slash,
     Percent,
-}
-
-impl P {
-    pub(crate) fn text(self) -> &'static str {
-        match self {
-            P::ColonColon => "::",
-            P::Colon => ":",
-            P::Comma => ",",
-            P::Semi => ";",
-            P::DotDot => "..",
-            P::Arrow => "->",
-            P::LArrow => "<-",
-            P::LParen => "(",
-            P::RParen => ")",
-            P::LBracket => "[",
-            P::RBracket => "]",
-            P::LBrace => "{",
-            P::RBrace => "}",
-            P::Lt => "<",
-            P::Gt => ">",
-            P::Hash => "#",
-            P::Dollar => "$",
-            P::Eq => "=",
-            P::Plus => "+",
-            P::Minus => "-",
-            P::Star => "*",
-            P::Slash => "/",
-            P::Percent => "%",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Tok {
-    Ident(Box<str>),
-    Kw(Kw),
-    Int(u128),
-    Float(f64),
-    Str(Box<str>),
-    P(P),
+    Lt,
+    Gt,
     Eof,
 }
 
-/// Splits `src` into tokens, ending with `Tok::Eof`.
-pub(crate) fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
-    let mut lexer = Lexer {
-        src,
-        bytes: src.as_bytes(),
-        pos: 0,
+impl Tok {
+    /// How the token is written, for messages. Tokens with varying text
+    /// describe their kind.
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Tok::Ident => "a name",
+            Tok::Int => "an integer",
+            Tok::Float => "a float",
+            Tok::Str | Tok::RawStr | Tok::FmtHead => "a string",
+            Tok::FmtMid | Tok::FmtTail => "the end of a hole",
+            Tok::Use => "`use`",
+            Tok::Template => "`template`",
+            Tok::For => "`for`",
+            Tok::In => "`in`",
+            Tok::Super => "`super`",
+            Tok::True => "`true`",
+            Tok::False => "`false`",
+            Tok::As => "`as`",
+            Tok::ColonColon => "`::`",
+            Tok::Colon => "`:`",
+            Tok::Comma => "`,`",
+            Tok::Semi => "`;`",
+            Tok::DotDot => "`..`",
+            Tok::Arrow => "`->`",
+            Tok::LArrow => "`<-`",
+            Tok::LParen => "`(`",
+            Tok::RParen => "`)`",
+            Tok::LBracket => "`[`",
+            Tok::RBracket => "`]`",
+            Tok::LBrace => "`{`",
+            Tok::RBrace => "`}`",
+            Tok::Bang => "`!`",
+            Tok::Dollar => "`$`",
+            Tok::Eq => "`=`",
+            Tok::Plus => "`+`",
+            Tok::Minus => "`-`",
+            Tok::Star => "`*`",
+            Tok::Slash => "`/`",
+            Tok::Percent => "`%`",
+            Tok::Lt => "`<`",
+            Tok::Gt => "`>`",
+            Tok::Eof => "the end of the input",
+        }
+    }
+}
+
+const KEYWORDS: [(&str, Tok); 8] = [
+    ("use", Tok::Use),
+    ("template", Tok::Template),
+    ("for", Tok::For),
+    ("in", Tok::In),
+    ("super", Tok::Super),
+    ("true", Tok::True),
+    ("false", Tok::False),
+    ("as", Tok::As),
+];
+
+/// The suffixes an integer literal may take.
+pub(crate) const INT_SUFFIXES: [&str; 12] = [
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+];
+
+/// The suffixes a float literal may take.
+pub(crate) const FLOAT_SUFFIXES: [&str; 2] = ["f32", "f64"];
+
+/// A source's tokens, as parallel arrays. The last token is `Eof`.
+pub(crate) struct Tokens {
+    pub(crate) kind: Vec<Tok>,
+    pub(crate) start: Vec<u32>,
+    pub(crate) end: Vec<u32>,
+    /// The symbol of each `Ident` token; `Symbol::NONE` for the others.
+    pub(crate) symbol: Vec<Symbol>,
+}
+
+impl Tokens {
+    fn push(&mut self, kind: Tok, start: usize, end: usize, symbol: Symbol) {
+        self.kind.push(kind);
+        self.start.push(start as u32);
+        self.end.push(end as u32);
+        self.symbol.push(symbol);
+    }
+}
+
+/// Splits `text`, source `source`, into tokens, interning names into
+/// `symbols`.
+pub(crate) fn lex(text: &str, source: u32, symbols: &mut Symbols) -> Result<Tokens, Error> {
+    let bytes = text.as_bytes();
+    let mut tokens = Tokens {
+        kind: Vec::with_capacity(text.len() / 3),
+        start: Vec::with_capacity(text.len() / 3),
+        end: Vec::with_capacity(text.len() / 3),
+        symbol: Vec::with_capacity(text.len() / 3),
     };
-    let mut toks = Vec::new();
-    loop {
-        lexer.skip_trivia()?;
-        let start = lexer.pos;
-        let Some(&c) = lexer.bytes.get(start) else {
-            toks.push((Tok::Eof, Span::new(start, start)));
-            return Ok(toks);
-        };
-        let tok = match c {
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => lexer.word()?,
-            b'0'..=b'9' => lexer.number()?,
-            b'"' => lexer.string()?,
-            _ => Tok::P(lexer.punct()?),
-        };
-        toks.push((tok, Span::new(start, lexer.pos)));
-    }
-}
+    let error = |start: usize, end: usize, message: String| {
+        Error::new(Span::new(source, start as u32, end as u32), message)
+    };
 
-struct Lexer<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl Lexer<'_> {
-    fn peek(&self, ahead: usize) -> Option<u8> {
-        self.bytes.get(self.pos + ahead).copied()
-    }
-
-    fn error(&self, start: usize, message: impl Into<String>) -> Error {
-        Error::new(Span::new(start, self.pos.max(start + 1)), message)
-    }
-
-    fn skip_trivia(&mut self) -> Result<(), Error> {
-        loop {
-            match (self.peek(0), self.peek(1)) {
-                (Some(c), _) if c.is_ascii_whitespace() => self.pos += 1,
-                (Some(b'/'), Some(b'/')) => {
-                    while self.peek(0).is_some_and(|c| c != b'\n') {
-                        self.pos += 1;
-                    }
+    // The open parentheses and brackets of each hole being lexed, innermost
+    // last.
+    let mut holes: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let start = i;
+        if let Some(&depth) = holes.last() {
+            let ends = match b {
+                b'}' => depth == 0,
+                b':' => (depth == 0) && (bytes.get(i + 1) != Some(&b':')),
+                b'{' => {
+                    return Err(error(start, start + 1, "a hole cannot hold `{`".into()));
                 }
-                (Some(b'/'), Some(b'*')) => {
-                    let start = self.pos;
-                    match self.src[(self.pos + 2)..].find("*/") {
-                        Some(end) => self.pos += end + 4,
-                        None => {
-                            self.pos = self.bytes.len();
-                            return Err(self.error(start, "unterminated comment"));
-                        }
-                    }
-                }
-                _ => return Ok(()),
-            }
-        }
-    }
-
-    fn word(&mut self) -> Result<Tok, Error> {
-        let start = self.pos;
-        while self
-            .peek(0)
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
-        {
-            self.pos += 1;
-        }
-        let word = &self.src[start..self.pos];
-        if word == "_" {
-            return Err(self.error(start, "`_` is not a name"));
-        }
-        Ok(match KEYWORDS.iter().find(|(k, _)| *k == word) {
-            Some(&(_, kw)) => Tok::Kw(kw),
-            None => Tok::Ident(word.into()),
-        })
-    }
-
-    fn digits(&mut self) {
-        while self
-            .peek(0)
-            .is_some_and(|c| c.is_ascii_digit() || c == b'_')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn number(&mut self) -> Result<Tok, Error> {
-        let start = self.pos;
-        self.digits();
-
-        let mut float = false;
-        if self.peek(0) == Some(b'.') && self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
-            float = true;
-            self.pos += 1;
-            self.digits();
-        }
-        if matches!(self.peek(0), Some(b'e' | b'E')) {
-            let sign = usize::from(matches!(self.peek(1), Some(b'+' | b'-')));
-            if self.peek(1 + sign).is_some_and(|c| c.is_ascii_digit()) {
-                float = true;
-                self.pos += 1 + sign;
-                self.digits();
-            }
-        }
-        if self
-            .peek(0)
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-        {
-            return Err(self.error(start, "numbers take no suffix"));
-        }
-
-        let text: String = self.src[start..self.pos]
-            .chars()
-            .filter(|&c| c != '_')
-            .collect();
-        if float {
-            text.parse()
-                .map(Tok::Float)
-                .map_err(|_| self.error(start, "invalid number"))
-        } else {
-            text.parse()
-                .map(Tok::Int)
-                .map_err(|_| self.error(start, "integer too large"))
-        }
-    }
-
-    fn string(&mut self) -> Result<Tok, Error> {
-        let start = self.pos;
-        self.pos += 1;
-        let mut out = String::new();
-        loop {
-            let Some(c) = self.src[self.pos..].chars().next() else {
-                return Err(self.error(start, "unterminated string"));
+                _ => false,
             };
-            self.pos += c.len_utf8();
-            match c {
-                '"' => return Ok(Tok::Str(out.into())),
-                '\\' => out.push(self.escape()?),
-                '\0' => return Err(self.error(start, "strings cannot hold NUL")),
-                c => out.push(c),
+            if ends {
+                let (kind, end) =
+                    string_rest(bytes, start, false).map_err(|(at, m)| error(at, at + 1, m))?;
+                tokens.push(kind, start, end, Symbol::NONE);
+                if kind == Tok::FmtTail {
+                    holes.pop();
+                }
+                i = end;
+                continue;
+            }
+            match b {
+                b'(' | b'[' => *holes.last_mut().expect("a hole is open") += 1,
+                b')' | b']' => {
+                    let depth = holes.last_mut().expect("a hole is open");
+                    *depth = depth.saturating_sub(1);
+                }
+                _ => {}
             }
         }
-    }
-
-    fn escape(&mut self) -> Result<char, Error> {
-        let start = self.pos - 1;
-        let Some(c) = self.peek(0) else {
-            return Err(self.error(start, "unterminated string"));
-        };
-        self.pos += 1;
-        match c {
-            b'n' => Ok('\n'),
-            b't' => Ok('\t'),
-            b'r' => Ok('\r'),
-            b'\\' => Ok('\\'),
-            b'"' => Ok('"'),
-            b'u' => {
-                if self.peek(0) != Some(b'{') {
-                    return Err(self.error(start, "expected `\\u{...}`"));
-                }
-                let Some(close) = self.src[self.pos..].find('}') else {
-                    return Err(self.error(start, "expected `\\u{...}`"));
-                };
-                let hex = &self.src[(self.pos + 1)..(self.pos + close)];
-                self.pos += close + 1;
-                match u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
-                    Some('\0') => Err(self.error(start, "strings cannot hold NUL")),
-                    Some(c) => Ok(c),
-                    None => Err(self.error(start, "invalid unicode escape")),
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
                 }
             }
-            _ => Err(self.error(start, "unknown escape")),
-        }
-    }
-
-    fn punct(&mut self) -> Result<P, Error> {
-        let start = self.pos;
-        let two = match (self.peek(0), self.peek(1)) {
-            (Some(b':'), Some(b':')) => Some(P::ColonColon),
-            (Some(b'.'), Some(b'.')) => Some(P::DotDot),
-            (Some(b'-'), Some(b'>')) => Some(P::Arrow),
-            (Some(b'<'), Some(b'-')) => Some(P::LArrow),
-            _ => None,
-        };
-        if let Some(p) = two {
-            self.pos += 2;
-            return Ok(p);
-        }
-
-        let p = match self.peek(0) {
-            Some(b':') => P::Colon,
-            Some(b',') => P::Comma,
-            Some(b';') => P::Semi,
-            Some(b'(') => P::LParen,
-            Some(b')') => P::RParen,
-            Some(b'[') => P::LBracket,
-            Some(b']') => P::RBracket,
-            Some(b'{') => P::LBrace,
-            Some(b'}') => P::RBrace,
-            Some(b'<') => P::Lt,
-            Some(b'>') => P::Gt,
-            Some(b'#') => P::Hash,
-            Some(b'$') => P::Dollar,
-            Some(b'=') => P::Eq,
-            Some(b'+') => P::Plus,
-            Some(b'-') => P::Minus,
-            Some(b'*') => P::Star,
-            Some(b'/') => P::Slash,
-            Some(b'%') => P::Percent,
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let mut depth = 1;
+                i += 2;
+                while depth > 0 {
+                    match (bytes.get(i), bytes.get(i + 1)) {
+                        (None, _) => {
+                            return Err(error(start, start + 2, "unterminated comment".into()));
+                        }
+                        (Some(b'/'), Some(b'*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        (Some(b'*'), Some(b'/')) => {
+                            depth -= 1;
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'r' if (bytes.get(i + 1) == Some(&b'#'))
+                && bytes
+                    .get(i + 2)
+                    .is_some_and(|&c| c.is_ascii_alphabetic() || (c == b'_')) =>
+            {
+                let mut j = i + 2;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                tokens.push(Tok::Ident, start, j, symbols.intern(&text[start..j]));
+                i = j;
+            }
+            b'r' if matches!(bytes.get(i + 1), Some(b'"' | b'#')) => {
+                let mut hashes = 0;
+                let mut j = i + 1;
+                while bytes.get(j) == Some(&b'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'"') {
+                    return Err(error(start, j, "expected `\"` to open a raw string".into()));
+                }
+                j += 1;
+                loop {
+                    match bytes.get(j) {
+                        None => {
+                            return Err(error(start, j, "unterminated raw string".into()));
+                        }
+                        Some(b'"')
+                            if bytes[(j + 1)..].len() >= hashes
+                                && bytes[(j + 1)..(j + 1 + hashes)].iter().all(|&c| c == b'#') =>
+                        {
+                            j += 1 + hashes;
+                            break;
+                        }
+                        Some(_) => j += 1,
+                    }
+                }
+                tokens.push(Tok::RawStr, start, j, Symbol::NONE);
+                i = j;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &text[start..i];
+                match KEYWORDS.iter().find(|(k, _)| *k == word) {
+                    Some(&(_, kw)) => {
+                        // `super` also leads paths, where it is a segment.
+                        let symbol = if kw == Tok::Super {
+                            symbols.intern(word)
+                        } else {
+                            Symbol::NONE
+                        };
+                        tokens.push(kw, start, i, symbol);
+                    }
+                    None => tokens.push(Tok::Ident, start, i, symbols.intern(word)),
+                }
+            }
+            b'0'..=b'9' => {
+                let (kind, end) = number(bytes, start).map_err(|(at, m)| error(start, at, m))?;
+                tokens.push(kind, start, end, Symbol::NONE);
+                i = end;
+            }
+            b'"' => {
+                let (kind, end) =
+                    string_rest(bytes, start, true).map_err(|(at, m)| error(at, at + 1, m))?;
+                tokens.push(kind, start, end, Symbol::NONE);
+                if kind == Tok::FmtHead {
+                    holes.push(0);
+                }
+                i = end;
+            }
             _ => {
-                let c = self.src[start..].chars().next().unwrap_or(' ');
-                self.pos += c.len_utf8();
-                return Err(self.error(start, format!("unexpected `{c}`")));
+                let next = bytes.get(i + 1).copied();
+                let (kind, len) = match (b, next) {
+                    (b':', Some(b':')) => (Tok::ColonColon, 2),
+                    (b'.', Some(b'.')) => (Tok::DotDot, 2),
+                    (b'-', Some(b'>')) => (Tok::Arrow, 2),
+                    (b'<', Some(b'-')) => (Tok::LArrow, 2),
+                    (b':', _) => (Tok::Colon, 1),
+                    (b',', _) => (Tok::Comma, 1),
+                    (b';', _) => (Tok::Semi, 1),
+                    (b'(', _) => (Tok::LParen, 1),
+                    (b')', _) => (Tok::RParen, 1),
+                    (b'[', _) => (Tok::LBracket, 1),
+                    (b']', _) => (Tok::RBracket, 1),
+                    (b'{', _) => (Tok::LBrace, 1),
+                    (b'}', _) => (Tok::RBrace, 1),
+                    (b'!', _) => (Tok::Bang, 1),
+                    (b'$', _) => (Tok::Dollar, 1),
+                    (b'=', _) => (Tok::Eq, 1),
+                    (b'+', _) => (Tok::Plus, 1),
+                    (b'-', _) => (Tok::Minus, 1),
+                    (b'*', _) => (Tok::Star, 1),
+                    (b'/', _) => (Tok::Slash, 1),
+                    (b'%', _) => (Tok::Percent, 1),
+                    (b'<', _) => (Tok::Lt, 1),
+                    (b'>', _) => (Tok::Gt, 1),
+                    _ => {
+                        let c = text[start..].chars().next().unwrap_or('?');
+                        let message = if c == '\'' {
+                            "character literals are not supported; use a string".to_string()
+                        } else {
+                            format!("unexpected character `{c}`")
+                        };
+                        return Err(error(start, start + c.len_utf8(), message));
+                    }
+                };
+                tokens.push(kind, start, start + len, Symbol::NONE);
+                i += len;
             }
-        };
-        self.pos += 1;
-        Ok(p)
+        }
     }
+    if !holes.is_empty() {
+        return Err(error(text.len(), text.len(), "unterminated string".into()));
+    }
+    tokens.push(Tok::Eof, text.len(), text.len(), Symbol::NONE);
+    Ok(tokens)
+}
+
+/// Lexes the rest of a string from `start`: its opening `"` when `open`,
+/// otherwise the `:` or `}` ending a hole, with the hole's spec up to its
+/// `}`. Then text runs to the next hole's `{` or the closing `"`, `{{` and
+/// `}}` standing for braces. Returns the token's kind and end, or the offset
+/// and message of what is wrong.
+fn string_rest(bytes: &[u8], start: usize, open: bool) -> Result<(Tok, usize), (usize, String)> {
+    let mut j = start + 1;
+    if !open && (bytes[start] == b':') {
+        loop {
+            match bytes.get(j) {
+                None | Some(b'"') => return Err((start, "unterminated hole".into())),
+                Some(b'{') => return Err((j, "a spec cannot hold `{`".into())),
+                Some(b'}') => break,
+                Some(_) => j += 1,
+            }
+        }
+        j += 1;
+    }
+    loop {
+        match (bytes.get(j), bytes.get(j + 1)) {
+            (None, _) => return Err((start, "unterminated string".into())),
+            (Some(b'\\'), Some(b'u')) if bytes.get(j + 2) == Some(&b'{') => {
+                // `\u{..}` names a character; its braces are not a hole.
+                j += 3;
+                while bytes.get(j).is_some_and(|&c| (c != b'}') && (c != b'"')) {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'}') {
+                    j += 1;
+                }
+            }
+            (Some(b'\\'), _) => j += 2,
+            (Some(b'{'), Some(b'{')) | (Some(b'}'), Some(b'}')) => j += 2,
+            (Some(b'{'), _) => {
+                let kind = if open { Tok::FmtHead } else { Tok::FmtMid };
+                return Ok((kind, j + 1));
+            }
+            (Some(b'}'), _) => {
+                return Err((j, "a `}` in a string is written `}}`".into()));
+            }
+            (Some(b'"'), _) => {
+                let kind = if open { Tok::Str } else { Tok::FmtTail };
+                return Ok((kind, j + 1));
+            }
+            (Some(_), _) => j += 1,
+        }
+    }
+}
+
+/// Lexes the number starting at `start`, returning its kind and end, or the
+/// offset and message of what is wrong with it.
+fn number(bytes: &[u8], start: usize) -> Result<(Tok, usize), (usize, String)> {
+    let mut i = start;
+    let radix = match (bytes[i], bytes.get(i + 1)) {
+        (b'0', Some(b'x')) => 16,
+        (b'0', Some(b'o')) => 8,
+        (b'0', Some(b'b')) => 2,
+        _ => 10,
+    };
+
+    let mut float = false;
+    if radix != 10 {
+        i += 2;
+        let digits = i;
+        while i < bytes.len() && (bytes[i] == b'_' || (bytes[i] as char).is_digit(radix)) {
+            i += 1;
+        }
+        if !bytes[digits..i].iter().any(|&c| c != b'_') {
+            return Err((i, "expected digits after the radix prefix".into()));
+        }
+    } else {
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+            float = true;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            let mut j = i + 1;
+            if matches!(bytes.get(j), Some(b'+' | b'-')) {
+                j += 1;
+            }
+            let digits = j;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if !bytes[digits..j].iter().any(|&c| c != b'_') {
+                return Err((j, "expected digits in the exponent".into()));
+            }
+            float = true;
+            i = j;
+        }
+    }
+
+    let suffix_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    let suffix = std::str::from_utf8(&bytes[suffix_start..i]).unwrap_or("");
+    if suffix.is_empty() {
+        return Ok((if float { Tok::Float } else { Tok::Int }, i));
+    }
+    if FLOAT_SUFFIXES.contains(&suffix) && (radix == 10) {
+        return Ok((Tok::Float, i));
+    }
+    if INT_SUFFIXES.contains(&suffix) && !float {
+        return Ok((Tok::Int, i));
+    }
+    Err((i, format!("invalid suffix `{suffix}` for a number")))
 }

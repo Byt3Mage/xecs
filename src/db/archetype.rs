@@ -20,17 +20,31 @@ use crate::{
 
 declare_id!(ArchetypeId, "A");
 
-/// The rows of every id holding exactly one set of components.
+/// The depth of an archetype's rows in each hierarchy they belong to, keyed
+/// by the hierarchy's edge component and sorted by it. A row in a hierarchy
+/// whose edge component is in the archetype has the entry's depth; a row
+/// without the edge component is a root, at depth 0, and has no entry.
+pub(crate) type Depths = Box<[(ComponentId, u32)]>;
+
+/// The rows of every id holding exactly one set of components, at one depth
+/// in each hierarchy they belong to.
 pub struct Archetype {
-    /// Every component the rows hold, tags included. The archetype's identity.
+    /// Every component the rows hold, tags included. With `depths`, the
+    /// archetype's identity.
     pub(crate) sig: Signature,
+    /// The rows' depth in each hierarchy whose edge component is in `sig`.
+    pub(crate) depths: Depths,
     /// The components with a column, sorted. Column `i` stores `cols[i]`.
     pub(crate) cols: Box<[ComponentId]>,
     pub(crate) data: TableData,
 }
 
 impl Archetype {
-    fn new(sig: Signature, components: &IdVec<ComponentId, ComponentRecord>) -> Self {
+    fn new(
+        sig: Signature,
+        depths: Depths,
+        components: &IdVec<ComponentId, ComponentRecord>,
+    ) -> Self {
         let (cols, columns): (Vec<_>, Vec<_>) = sig
             .iter()
             .filter_map(|&c| Some((c, Column::new(RowLayout::new(components[c].def.layout())?))))
@@ -38,9 +52,19 @@ impl Archetype {
 
         Self {
             sig,
+            depths,
             cols: cols.into(),
             data: TableData::new(columns.into()),
         }
+    }
+
+    /// The rows' depth in the hierarchy whose edge component is `edge`: 0
+    /// when they are not in it.
+    #[inline]
+    pub(crate) fn depth(&self, edge: ComponentId) -> u32 {
+        self.depths
+            .binary_search_by_key(&edge, |&(c, _)| c)
+            .map_or(0, |i| self.depths[i].1)
     }
 
     #[inline(always)]
@@ -78,8 +102,8 @@ impl Archetype {
 /// The archetypes of one database. Archetypes are never removed.
 pub(crate) struct Archetypes {
     list: IdVec<ArchetypeId, Archetype>,
-    /// Every archetype, found by its signature. Each entry is hashed from its
-    /// signature with `hasher`.
+    /// Every archetype, found by its signature and depths. Each entry is
+    /// hashed from both with `hasher`.
     by_sig: HashTable<ArchetypeId>,
     hasher: RandomState,
 }
@@ -97,6 +121,7 @@ impl Archetypes {
         };
         archetypes.insert(Archetype {
             sig: Signature::from([]),
+            depths: Box::new([]),
             cols: Box::new([]),
             data: TableData::new(Box::new([])),
         });
@@ -109,27 +134,33 @@ impl Archetypes {
         self.list.ids_from(start)
     }
 
-    /// The archetype with signature `sig`, created if it doesn't exist.
+    /// The archetype with signature `sig` and depths `depths`, created if it
+    /// doesn't exist.
     fn get_or_create(
         &mut self,
         sig: Signature,
+        depths: Depths,
         components: &IdVec<ComponentId, ComponentRecord>,
     ) -> ArchetypeId {
-        let hash = self.hasher.hash_one(&*sig);
+        let hash = self.hasher.hash_one((&*sig, &*depths));
         let list = &self.list;
-        match self.by_sig.find(hash, |&a| list[a].sig == sig) {
+        match self.by_sig.find(hash, |&a| {
+            (list[a].sig == sig) && (list[a].depths == depths)
+        }) {
             Some(&id) => id,
-            None => self.insert(Archetype::new(sig, components)),
+            None => self.insert(Archetype::new(sig, depths, components)),
         }
     }
 
-    /// Adds `archetype`, whose signature is not yet an archetype's.
+    /// Adds `archetype`, whose signature and depths are not yet an
+    /// archetype's.
     fn insert(&mut self, archetype: Archetype) -> ArchetypeId {
-        let hash = self.hasher.hash_one(&*archetype.sig);
+        let hash = self.hasher.hash_one((&*archetype.sig, &*archetype.depths));
         let id = self.list.push(archetype).expect("too many archetypes");
         let (list, hasher) = (&self.list, &self.hasher);
-        self.by_sig
-            .insert_unique(hash, id, |&a| hasher.hash_one(&*list[a].sig));
+        self.by_sig.insert_unique(hash, id, |&a| {
+            hasher.hash_one((&*list[a].sig, &*list[a].depths))
+        });
         id
     }
 
@@ -296,12 +327,25 @@ pub(crate) struct RemoveTransition {
     pub(crate) moves: Box<[[u32; 2]]>,
 }
 
+/// The transition taken by moving a row to another depth in a hierarchy.
+pub(crate) struct DepthTransition {
+    src: ArchetypeId,
+    /// The set holding only the hierarchy's edge component.
+    set: SetId,
+    depth: u32,
+    /// Writes the edge when `src` lacks it, joining the hierarchy; otherwise
+    /// its `writes` is empty and its `moves` carry every column.
+    pub(crate) inner: InsertTransition,
+}
+
 /// Every transition of one database, built on first use.
 pub(crate) struct Transitions {
     /// Insert transitions, found by source archetype and set.
     inserts: HashTable<InsertTransition>,
     /// Remove transitions, found by source archetype and set.
     removes: HashTable<RemoveTransition>,
+    /// Depth transitions, found by source archetype, set, and depth.
+    depths: HashTable<DepthTransition>,
     /// Insert transitions out of the root archetype, by set: the transition
     /// every creation takes.
     roots: Vec<Option<InsertTransition>>,
@@ -313,6 +357,7 @@ impl Transitions {
         Self {
             inserts: HashTable::new(),
             removes: HashTable::new(),
+            depths: HashTable::new(),
             roots: Vec::new(),
             hasher: RandomState::new(),
         }
@@ -364,6 +409,38 @@ impl Transitions {
             .into_mut()
     }
 
+    /// The transition taken by moving a row of `src` to `depth`, at which
+    /// `src` is not, in the hierarchy whose edge component `set` holds
+    /// alone. When `src` lacks the edge component, it adds it, writing the
+    /// edge; otherwise the row moves whole, keeping its edge.
+    #[inline]
+    pub(crate) fn depth(
+        &mut self,
+        src: ArchetypeId,
+        set: SetId,
+        depth: u32,
+        archetypes: &mut Archetypes,
+        sets: &Sets,
+        components: &IdVec<ComponentId, ComponentRecord>,
+    ) -> &InsertTransition {
+        let Self { depths, hasher, .. } = self;
+        let key = (src, set, depth);
+        &depths
+            .entry(
+                hasher.hash_one(key),
+                |t| (t.src, t.set, t.depth) == key,
+                |t| hasher.hash_one((t.src, t.set, t.depth)),
+            )
+            .or_insert_with(|| DepthTransition {
+                src,
+                set,
+                depth,
+                inner: build_depth(src, set, depth, archetypes, sets, components),
+            })
+            .into_mut()
+            .inner
+    }
+
     /// The transition taken by creating a row holding `set`.
     #[inline]
     pub(crate) fn root(
@@ -406,7 +483,8 @@ fn build_insert(
         };
     };
 
-    let dst = archetypes.get_or_create(sig, components);
+    let depths = archetypes[src].depths.clone();
+    let dst = archetypes.get_or_create(sig, depths, components);
     let (writes, moves) = plan_moved(&archetypes[src].cols, &archetypes[dst].cols, &record.sized);
     InsertTransition {
         src,
@@ -437,12 +515,63 @@ fn build_remove(
         };
     };
 
-    let dst = archetypes.get_or_create(sig, components);
+    let depths = archetypes[src]
+        .depths
+        .iter()
+        .copied()
+        .filter(|&(c, _)| sig.has_id(&c))
+        .collect();
+    let dst = archetypes.get_or_create(sig, depths, components);
     RemoveTransition {
         src,
         set,
         dst,
         moves: plan_kept(&archetypes[src].cols, &archetypes[dst].cols),
+    }
+}
+
+/// Builds the transition taken by moving a row of `src` to `depth` in the
+/// hierarchy whose edge component `set` holds alone, creating the
+/// destination archetype if needed. It writes the edge when `src` lacks the
+/// edge component; otherwise every column moves.
+#[cold]
+#[inline(never)]
+fn build_depth(
+    src: ArchetypeId,
+    set: SetId,
+    depth: u32,
+    archetypes: &mut Archetypes,
+    sets: &Sets,
+    components: &IdVec<ComponentId, ComponentRecord>,
+) -> InsertTransition {
+    let record = &sets[set];
+    let edge = record.sig[0];
+    let source = &archetypes[src];
+    let write = !source.has_component(edge);
+    let sig = source
+        .sig
+        .try_union(&record.sig)
+        .unwrap_or_else(|| source.sig.clone());
+
+    let mut depths: Vec<_> = source.depths.to_vec();
+    match depths.binary_search_by_key(&edge, |&(c, _)| c) {
+        Ok(i) => depths[i].1 = depth,
+        Err(i) => depths.insert(i, (edge, depth)),
+    }
+
+    let dst = archetypes.get_or_create(sig, depths.into(), components);
+    let (src_cols, dst_cols) = (&archetypes[src].cols, &archetypes[dst].cols);
+    let (writes, moves) = if write {
+        plan_moved(src_cols, dst_cols, &record.sized)
+    } else {
+        (Box::default(), plan_kept(src_cols, dst_cols))
+    };
+    InsertTransition {
+        src,
+        set,
+        dst,
+        writes,
+        moves,
     }
 }
 

@@ -185,7 +185,7 @@ pub(crate) const fn assert_writable<T: ComponentTuple>() {
 /// When `K` has a column, `writes[*next]` is a column of `data` storing `K`,
 /// and `row` is within `data`'s capacity.
 #[inline(always)]
-unsafe fn write_one<K: Component>(
+pub(crate) unsafe fn write_one<K: Component>(
     value: K::Data,
     data: &mut TableData,
     writes: &[u32],

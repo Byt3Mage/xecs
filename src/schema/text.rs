@@ -36,11 +36,63 @@ impl<const N: usize> Str<N> {
         N == 0 || self.0[0] == 0
     }
 
+    /// The text `text`, for constants: a text longer than `N` bytes, or
+    /// holding a NUL, fails to compile in a `const`, and panics otherwise.
+    pub const fn lit(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        assert!(bytes.len() <= N, "the text is longer than its `Str` holds");
+        let mut out = [0; N];
+        let mut i = 0;
+        while i < bytes.len() {
+            assert!(bytes[i] != 0, "the text holds a NUL");
+            out[i] = bytes[i];
+            i += 1;
+        }
+        Self(out)
+    }
+
+    /// The text `args` formats, as [`format_str!`](crate::format_str)
+    /// builds it.
+    pub fn format(args: fmt::Arguments<'_>) -> Result<Self, StrError> {
+        /// Copies what fits and counts every byte.
+        struct Writer<const N: usize> {
+            bytes: [u8; N],
+            len: usize,
+            nul: bool,
+        }
+
+        impl<const N: usize> fmt::Write for Writer<N> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let end = self.len + s.len();
+                if end <= N {
+                    self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+                }
+                self.nul |= s.as_bytes().contains(&0);
+                self.len = end;
+                Ok(())
+            }
+        }
+
+        let mut w = Writer::<N> {
+            bytes: [0; N],
+            len: 0,
+            nul: false,
+        };
+        fmt::write(&mut w, args).expect("the writer never fails");
+        if w.len > N {
+            return Err(StrError::TooLong { len: w.len, cap: N });
+        }
+        if w.nul {
+            return Err(StrError::Nul);
+        }
+        Ok(Self(w.bytes))
+    }
+
     #[inline]
     pub fn as_str(&self) -> &str {
         // SAFETY: the bytes before the first zero are UTF-8: every `Str` is
-        // built by `try_from`, which copies a `&str`, or is read from bytes
-        // that passed its shape's validation.
+        // built by `try_from`, `lit`, or `format`, which copy whole `&str`s,
+        // or is read from bytes that passed its shape's validation.
         unsafe { std::str::from_utf8_unchecked(&self.0[..self.len()]) }
     }
 }

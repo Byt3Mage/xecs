@@ -1,17 +1,11 @@
 use std::error::Error;
 
-use xecs::{
-    Catalog, Component, DataType, Database, Def, Native, Tag, bind, insert, schema, shape::Kind,
-};
-
-bind! {
-    namespace test::schema;
-
-    pub Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
-}
+use xecs::{Catalog, Component, DataType, Database, Def, Native, Tag, insert, schema, shape::Kind};
 
 schema! {
     namespace test::schema;
+
+    pub type Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
 
     pub component Health: f32;
     pub component Velocity: Vec3;
