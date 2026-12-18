@@ -8,24 +8,25 @@ use crate::{
     ast::{Ast, Kind, NONE, Node},
     format::{self, Const},
     program::{
-        Entry, Name, NumTy, Op, Param, PathId, Piece, Program, Record, Slice, StrId, Template,
-        Type, TypeArg, TypeId, Unit, Use, Value, ValueId,
+        Entry, Module, Name, NumTy, Op, Param, PathId, Piece, Program, Record, Slice, StrId,
+        Template, Type, TypeArg, TypeId, Unit, UseItem, UseTree, UseTreeId, Value, ValueId, Vis,
     },
     symbols::{Symbol, Symbols},
 };
 
-/// Lowers the parsed `asts` of `sources`, the main source first, into a
-/// program.
-pub(crate) fn lower(
-    sources: &[Source<'_>],
-    asts: &[Ast],
-    symbols: Symbols,
-) -> Result<Program, Error> {
+/// Lowers `ast`, parsed from `source`, into a program.
+pub(crate) fn lower(source: &Source<'_>, ast: &Ast, symbols: Symbols) -> Result<Program, Error> {
     let mut l = Lower {
-        sources,
-        asts,
+        source: source.text,
+        ast,
         p: Program {
             symbols,
+            module: Module {
+                vis: Vis::Private,
+                name: Symbol::NONE,
+                span: Span::default(),
+                name_span: Span::default(),
+            },
             uses: Vec::new(),
             main: Unit::default(),
             templates: Vec::new(),
@@ -34,6 +35,8 @@ pub(crate) fn lower(
             items: Vec::new(),
             fields: Vec::new(),
             pieces: Vec::new(),
+            use_trees: Vec::new(),
+            use_lists: Vec::new(),
             segments: Vec::new(),
             paths: Vec::new(),
             strings: String::new(),
@@ -43,15 +46,9 @@ pub(crate) fn lower(
         },
         path_table: HashTable::new(),
         hasher: RandomState::new(),
-        modules: Vec::new(),
-        uses: Vec::new(),
         templates: AHashMap::new(),
-        resolved: AHashMap::new(),
         defaults: AHashMap::new(),
-        ast_paths: asts
-            .iter()
-            .map(|ast| vec![PathId(u32::MAX); ast.lists.len()])
-            .collect(),
+        ast_paths: vec![PathId(u32::MAX); ast.lists.len()],
         symbol_buf: Vec::new(),
         spreading: Vec::new(),
         pool: Vec::new(),
@@ -60,21 +57,21 @@ pub(crate) fn lower(
     };
     l.index()?;
 
-    let main_templates: Vec<u32> = asts[0]
-        .list(asts[0].items)
+    let templates: Vec<u32> = ast
+        .list(ast.items)
         .iter()
         .copied()
-        .filter(|&n| asts[0].node(n).kind == Kind::Template)
+        .filter(|&n| ast.node(n).kind == Kind::Template)
         .collect();
-    for node in main_templates {
+    for node in templates {
         let template = l.template(node)?;
         l.p.templates.push(template);
     }
 
     let mut unit = Unit::default();
     let mut scope = Scope::default();
-    let mut env = Env::new(0);
-    let items = asts[0].items;
+    let mut env = Env::new();
+    let items = ast.items;
     l.declare(&mut unit, &mut scope, &mut env, items, None)?;
     l.group(
         &mut unit,
@@ -102,9 +99,10 @@ struct Scope {
     declared: Vec<u32>,
     /// How many of `declared` the defining pass has met.
     cursor: usize,
-    /// Every spread in the scope, in the order the declaring pass met
-    /// them: the template's source and node, and the scope of its records.
-    spreads: Vec<(u32, u32, Scope)>,
+    /// Every spread of one of the blueprint's own templates in the scope,
+    /// in the order the declaring pass met them: the template's node, and
+    /// the scope of its records.
+    spreads: Vec<(u32, Scope)>,
     /// How many of `spreads` the defining pass has met.
     spread_cursor: usize,
 }
@@ -193,8 +191,6 @@ impl Slot {
 
 /// What names mean where a body is lowered.
 struct Env {
-    /// The source the body was written in.
-    src: u32,
     /// The loop variables in scope, innermost last.
     loops: Vec<(Symbol, i128)>,
     /// The parameters in scope, and the value each stands for.
@@ -204,9 +200,8 @@ struct Env {
 }
 
 impl Env {
-    fn new(src: u32) -> Self {
+    fn new() -> Self {
         Self {
-            src,
             loops: Vec::new(),
             params: Vec::new(),
             default: false,
@@ -222,41 +217,76 @@ enum Sup {
     TemplateRoot,
 }
 
-/// One record's entries while its body is lowered.
+/// One record's entries while its body is lowered, a segment per spread of
+/// another blueprint's template.
 #[derive(Default)]
 struct Builder {
+    segments: Vec<Segment>,
+    /// Whether removals are kept for when the record is created even when
+    /// they remove nothing written so far: at a template's root, where they
+    /// act on the record the template is applied to.
+    lenient: bool,
+}
+
+/// The entries from one spread of another blueprint's template to the next.
+#[derive(Default)]
+struct Segment {
+    /// The spread starting the segment; none for the base.
+    apply: Option<(PathId, Slice, Span)>,
+    removes: Vec<Removal>,
     sets: Vec<(PathId, Option<ValueId>, Span)>,
     edges: Vec<(PathId, ValueId, Option<ValueId>, Span)>,
+}
+
+/// A removal kept for when the record is created.
+#[derive(Clone, Copy)]
+enum Removal {
+    /// `!path`.
+    All(PathId, Span),
+    /// `!rel(target)`.
+    Edge(PathId, ValueId, Span),
+}
+
+impl Builder {
+    /// A builder with an empty base.
+    fn reset(&mut self, lenient: bool) {
+        self.segments.clear();
+        self.segments.push(Segment::default());
+        self.lenient = lenient;
+    }
+
+    /// The segment entries are written to.
+    fn last(&mut self) -> &mut Segment {
+        self.segments.last_mut().expect("a builder has its base")
+    }
+
+    /// Whether a removal must be kept for when the record is created.
+    fn keeps_removals(&self) -> bool {
+        self.lenient || (self.segments.len() > 1)
+    }
 }
 
 /// An edge every record of a scope starts with: `Rel <- { .. }`.
 type Initial = Option<(PathId, ValueId, Option<ValueId>, Span)>;
 
 struct Lower<'a> {
-    sources: &'a [Source<'a>],
-    asts: &'a [Ast],
+    source: &'a str,
+    ast: &'a Ast,
     p: Program,
     /// Every interned path, found by its segments.
     path_table: HashTable<PathId>,
     hasher: RandomState,
-    /// Each source's module.
-    modules: Vec<PathId>,
-    /// Each source's `use` lines: path, and whether it is a glob.
-    uses: Vec<Vec<(PathId, bool)>>,
-    /// Every template, by module and name: its source and node.
-    templates: AHashMap<(PathId, Symbol), (u32, u32)>,
-    /// The template each spread path resolved to, by the source it was
-    /// written in.
-    resolved: AHashMap<(u32, PathId), (u32, u32)>,
-    /// The path each source's path lists name, by the list's offset, or
-    /// `u32::MAX` before the list is first met.
-    ast_paths: Vec<Vec<PathId>>,
+    /// The blueprint's templates, by name: their nodes.
+    templates: AHashMap<Symbol, u32>,
+    /// The path each path list names, by the list's offset, or `u32::MAX`
+    /// before the list is first met.
+    ast_paths: Vec<PathId>,
     /// Scratch space for the segments of a path being interned.
     symbol_buf: Vec<Symbol>,
-    /// Each parameter's lowered default, by its source and node.
-    defaults: AHashMap<(u32, u32), ValueId>,
+    /// Each parameter's lowered default, by its node.
+    defaults: AHashMap<u32, ValueId>,
     /// The templates whose records are being declared, outermost first.
-    spreading: Vec<(u32, u32)>,
+    spreading: Vec<u32>,
     /// Builders not in use.
     pool: Vec<Builder>,
     /// Items of the arrays and tuples being lowered, innermost last.
@@ -267,12 +297,12 @@ struct Lower<'a> {
 
 impl Lower<'_> {
     #[inline]
-    fn span(src: u32, node: &Node) -> Span {
-        Span::new(src, node.start, node.end)
+    fn span(node: &Node) -> Span {
+        Span::new(node.start, node.end)
     }
 
-    fn text(&self, src: u32, node: &Node) -> &str {
-        &self.sources[src as usize].text[(node.start as usize)..(node.end as usize)]
+    fn text(&self, node: &Node) -> &str {
+        &self.source[(node.start as usize)..(node.end as usize)]
     }
 
     fn intern_path(&mut self, segments: &[Symbol]) -> PathId {
@@ -300,26 +330,22 @@ impl Lower<'_> {
         id
     }
 
-    /// The path written as the symbol list at `list` in source `src`.
+    /// The path written as the symbol list at `list`.
     /// Each path is interned once, the first time it is met, and found
     /// again by its list's offset.
-    fn ast_path(&mut self, src: u32, list: u32) -> PathId {
-        let cached = self.ast_paths[src as usize][list as usize];
+    fn ast_path(&mut self, list: u32) -> PathId {
+        let cached = self.ast_paths[list as usize];
         if cached.0 != u32::MAX {
             return cached;
         }
-        let asts = self.asts;
+        let ast = self.ast;
         self.symbol_buf.clear();
-        self.symbol_buf.extend(
-            asts[src as usize]
-                .list(list)
-                .iter()
-                .map(|&s| Symbol::from_raw(s)),
-        );
+        self.symbol_buf
+            .extend(ast.list(list).iter().map(|&s| Symbol::from_raw(s)));
         let buf = std::mem::take(&mut self.symbol_buf);
         let id = self.intern_path(&buf);
         self.symbol_buf = buf;
-        self.ast_paths[src as usize][list as usize] = id;
+        self.ast_paths[list as usize] = id;
         id
     }
 
@@ -339,79 +365,122 @@ impl Lower<'_> {
         id
     }
 
-    /// Records every source's module, `use` lines, and templates.
+    /// Records the blueprint's module, `use` declarations, and templates.
     fn index(&mut self) -> Result<(), Error> {
-        for (src, source) in self.sources.iter().enumerate() {
-            let segments: Vec<Symbol> = source
-                .module
-                .split("::")
-                .filter(|s| !s.is_empty())
-                .map(|s| self.p.symbols.intern(s))
-                .collect();
-            let module = self.intern_path(&segments);
-            self.modules.push(module);
+        let ast = self.ast;
+        let header = *ast.node(ast.module);
+        let vis = self.vis(header.a);
+        self.p.module = Module {
+            vis,
+            name: Symbol::from_raw(header.b),
+            span: Self::span(&header),
+            name_span: Span::new(header.c, header.d),
+        };
 
-            let src = src as u32;
-            let ast = &self.asts[src as usize];
-            let mut uses = Vec::new();
-            for &item in ast.list(ast.items) {
-                let node = *ast.node(item);
-                match node.kind {
-                    Kind::Use => {
-                        let path = self.ast_path(src, node.a);
-                        let glob = node.b == 1;
-                        uses.push((path, glob));
-                        if src == 0 {
-                            self.p.uses.push(Use {
-                                path,
-                                glob,
-                                span: Self::span(src, &node),
-                            });
-                        }
-                    }
-                    Kind::Template => {
-                        let name = Symbol::from_raw(node.a);
-                        if self.templates.insert((module, name), (src, item)).is_some() {
-                            return Err(Error::new(
-                                Self::span(src, &node),
-                                format!("template `{}` is declared twice", self.p.name(name)),
-                            ));
-                        }
-                    }
-                    _ => {}
+        for &item in ast.list(ast.items) {
+            let node = *ast.node(item);
+            match node.kind {
+                Kind::Use => {
+                    let vis = self.vis(node.a);
+                    let tree = self.use_tree(node.b);
+                    self.p.uses.push(UseItem {
+                        vis,
+                        leading_colon: node.c == 1,
+                        tree,
+                        span: Self::span(&node),
+                    });
                 }
+                Kind::Template => {
+                    let name = Symbol::from_raw(node.a);
+                    if self.templates.insert(name, item).is_some() {
+                        return Err(Error::new(
+                            Self::span(&node),
+                            format!("template `{}` is declared twice", self.p.name(name)),
+                        ));
+                    }
+                }
+                _ => {}
             }
-            self.uses.push(uses);
         }
         Ok(())
     }
 
-    /// Lowers the main source's template at `node` on its own.
+    /// The visibility at the `Vis` node `node`.
+    fn vis(&mut self, node: u32) -> Vis {
+        let n = *self.ast.node(node);
+        match n.a {
+            0 => Vis::Private,
+            1 => Vis::Pub,
+            2 => Vis::Crate,
+            3 => Vis::SelfMod,
+            4 => Vis::Super,
+            _ => Vis::In(self.ast_path(n.b)),
+        }
+    }
+
+    /// The use tree at `node`.
+    fn use_tree(&mut self, node: u32) -> UseTreeId {
+        let ast = self.ast;
+        let n = *ast.node(node);
+        let tree = match n.kind {
+            Kind::UsePath => {
+                let rest = self.use_tree(n.b);
+                UseTree::Path {
+                    segment: Symbol::from_raw(n.a),
+                    span: Self::span(&n),
+                    rest,
+                }
+            }
+            Kind::UseName => UseTree::Name {
+                name: Symbol::from_raw(n.a),
+                span: Self::span(&n),
+                rename: (n.b != NONE).then(|| (Symbol::from_raw(n.b), Span::new(n.c, n.d))),
+            },
+            Kind::UseGlob => UseTree::Glob {
+                span: Self::span(&n),
+            },
+            _ => {
+                let items: Vec<UseTreeId> =
+                    ast.list(n.a).iter().map(|&t| self.use_tree(t)).collect();
+                let start = self.p.use_lists.len() as u32;
+                let len = items.len() as u32;
+                self.p.use_lists.extend(items);
+                UseTree::Group {
+                    items: Slice { start, len },
+                }
+            }
+        };
+        let id = UseTreeId(self.p.use_trees.len() as u32);
+        self.p.use_trees.push(tree);
+        id
+    }
+
+    /// Lowers the template at `node` on its own.
     fn template(&mut self, node: u32) -> Result<Template, Error> {
-        let ast = &self.asts[0];
+        let ast = &self.ast;
         let t = *ast.node(node);
         let mut unit = Unit::default();
         unit.records.push(Record {
             name: None,
             parent: None,
             entries: Slice::default(),
-            span: Self::span(0, &t),
+            span: Self::span(&t),
         });
 
         let mut params = Vec::new();
-        let mut env = Env::new(0);
+        let mut env = Env::new();
         for (i, &param) in ast.list(t.b).iter().enumerate() {
-            let pn = *self.asts[0].node(param);
+            let pn = *self.ast.node(param);
             let name = Symbol::from_raw(pn.a);
-            let span = Self::span(0, &pn);
+            let span = Self::span(&pn);
             if env.params.iter().any(|&(n, _)| n == name) {
                 return Err(Error::new(
                     span,
                     format!("parameter `${}` is declared twice", self.p.name(name)),
                 ));
             }
-            let ty = self.ty(0, pn.b)?;
-            let default = self.default(0, pn.c)?;
+            let ty = self.ty(pn.b)?;
+            let default = self.default(pn.c)?;
             let value = self.push_value(Value::Param(i as u32), span);
             env.params.push((name, value));
             params.push(Param {
@@ -423,11 +492,12 @@ impl Lower<'_> {
         }
 
         let mut scope = Scope::default();
-        self.spreading.push((0, node));
+        self.spreading.push(node);
         let declared = self.declare(&mut unit, &mut scope, &mut env, t.c, Some(0));
         self.spreading.pop();
         declared?;
         let mut b = self.pool.pop().unwrap_or_default();
+        b.reset(true);
         self.members(
             &mut unit,
             &mut scope,
@@ -443,48 +513,48 @@ impl Lower<'_> {
             name: Symbol::from_raw(t.a),
             params,
             unit,
-            span: Self::span(0, &t),
+            span: Self::span(&t),
         })
     }
 
-    /// The default value of the parameter at `param` in source `src`, if it
-    /// has one, lowered once and shared by every spread.
-    fn cached_default(&mut self, src: u32, param: u32) -> Result<Option<ValueId>, Error> {
-        if let Some(&value) = self.defaults.get(&(src, param)) {
+    /// The default value of the parameter at `param`, if it has one, lowered
+    /// once and shared by every spread.
+    fn cached_default(&mut self, param: u32) -> Result<Option<ValueId>, Error> {
+        if let Some(&value) = self.defaults.get(&param) {
             return Ok(Some(value));
         }
-        let node = self.asts[src as usize].node(param).c;
-        let value = self.default(src, node)?;
+        let node = self.ast.node(param).c;
+        let value = self.default(node)?;
         if let Some(value) = value {
-            self.defaults.insert((src, param), value);
+            self.defaults.insert(param, value);
         }
         Ok(value)
     }
 
-    /// The default value at `node` in source `src`, if any.
-    fn default(&mut self, src: u32, node: u32) -> Result<Option<ValueId>, Error> {
+    /// The default value at `node`, if any.
+    fn default(&mut self, node: u32) -> Result<Option<ValueId>, Error> {
         if node == NONE {
             return Ok(None);
         }
-        let mut env = Env::new(src);
+        let mut env = Env::new();
         env.default = true;
         let value = self.value(&Scope::default(), &env, node, Sup::TemplateRoot)?;
         Ok(Some(value))
     }
 
-    fn ty(&mut self, src: u32, node: u32) -> Result<TypeId, Error> {
-        let asts = self.asts;
-        let n = *self.asts[src as usize].node(node);
+    fn ty(&mut self, node: u32) -> Result<TypeId, Error> {
+        let ast = self.ast;
+        let n = *self.ast.node(node);
         let ty = match n.kind {
             Kind::TyPath => {
-                let path = self.ast_path(src, n.a);
+                let path = self.ast_path(n.a);
                 let mut args = Vec::new();
-                for &arg in asts[src as usize].list(n.b) {
-                    let an = *self.asts[src as usize].node(arg);
+                for &arg in ast.list(n.b) {
+                    let an = *self.ast.node(arg);
                     args.push(if an.kind == Kind::TyInt {
-                        TypeArg::Int(self.ty_int(src, &an)?)
+                        TypeArg::Int(self.ty_int(&an)?)
                     } else {
-                        TypeArg::Type(self.ty(src, arg)?)
+                        TypeArg::Type(self.ty(arg)?)
                     });
                 }
                 let start = self.p.type_args.len() as u32;
@@ -493,14 +563,14 @@ impl Lower<'_> {
                 Type::Path(path, Slice { start, len })
             }
             Kind::TyArray => {
-                let elem = self.ty(src, n.a)?;
-                let len = self.ty_int(src, self.asts[src as usize].node(n.b))?;
+                let elem = self.ty(n.a)?;
+                let len = self.ty_int(self.ast.node(n.b))?;
                 Type::Array(elem, len)
             }
             Kind::TyTuple => {
                 let mut list = Vec::new();
-                for &t in asts[src as usize].list(n.a) {
-                    list.push(self.ty(src, t)?);
+                for &t in ast.list(n.a) {
+                    list.push(self.ty(t)?);
                 }
                 let start = self.p.type_list.len() as u32;
                 let len = list.len() as u32;
@@ -514,12 +584,11 @@ impl Lower<'_> {
         Ok(id)
     }
 
-    fn ty_int(&self, src: u32, node: &Node) -> Result<u64, Error> {
-        let value =
-            parse_int(self.text(src, node)).map_err(|m| Error::new(Self::span(src, node), m))?;
+    fn ty_int(&self, node: &Node) -> Result<u64, Error> {
+        let value = parse_int(self.text(node)).map_err(|m| Error::new(Self::span(node), m))?;
         u64::try_from(value).map_err(|_| {
             Error::new(
-                Self::span(src, node),
+                Self::span(node),
                 "expected a non-negative integer that fits in 64 bits",
             )
         })
@@ -536,10 +605,9 @@ impl Lower<'_> {
         list: u32,
         parent: Option<u32>,
     ) -> Result<(), Error> {
-        let asts = self.asts;
-        let src = env.src;
-        for &member in asts[src as usize].list(list) {
-            let n = *self.asts[src as usize].node(member);
+        let ast = self.ast;
+        for &member in ast.list(list) {
+            let n = *self.ast.node(member);
             match n.kind {
                 Kind::Record => {
                     let id = unit.records.len() as u32;
@@ -560,7 +628,7 @@ impl Lower<'_> {
                         let slot = scope.names.entry(name.symbol).or_insert_with(Slot::new);
                         if !slot.insert(name.index, id) {
                             return Err(Error::new(
-                                Self::span(src, &n),
+                                Self::span(&n),
                                 format!("`{}` is declared twice", self.name_text(name)),
                             ));
                         }
@@ -570,7 +638,7 @@ impl Lower<'_> {
                         name,
                         parent,
                         entries: Slice::default(),
-                        span: Self::span(src, &n),
+                        span: Self::span(&n),
                     });
                     scope.declared.push(id);
                     self.declare(unit, scope, env, n.c, Some(id))?;
@@ -586,23 +654,24 @@ impl Lower<'_> {
                 }
                 Kind::ScopeOut | Kind::ScopeIn => self.declare(unit, scope, env, n.c, parent)?,
                 Kind::Spread => {
-                    let span = Self::span(src, &n);
-                    let path = self.ast_path(src, n.a);
-                    let (t_src, t_node) = self.resolve(src, path, span)?;
-                    if self.spreading.contains(&(t_src, t_node)) {
+                    let Some(t_node) = self.local_template(n.a) else {
+                        continue;
+                    };
+                    if self.spreading.contains(&t_node) {
+                        let name = Symbol::from_raw(self.ast.node(t_node).a);
                         return Err(Error::new(
-                            span,
-                            format!("template `{}` spreads itself", self.p.path_text(path)),
+                            Self::span(&n),
+                            format!("template `{}` spreads itself", self.p.name(name)),
                         ));
                     }
-                    let body = self.asts[t_src as usize].node(t_node).c;
+                    let body = self.ast.node(t_node).c;
                     let mut t_scope = Scope::default();
-                    let mut t_env = Env::new(t_src);
-                    self.spreading.push((t_src, t_node));
+                    let mut t_env = Env::new();
+                    self.spreading.push(t_node);
                     let result = self.declare(unit, &mut t_scope, &mut t_env, body, parent);
                     self.spreading.pop();
                     result?;
-                    scope.spreads.push((t_src, t_node, t_scope));
+                    scope.spreads.push((t_node, t_scope));
                 }
                 _ => {}
             }
@@ -616,7 +685,7 @@ impl Lower<'_> {
         let to = self.fold(env, n.c)?;
         if from > to {
             return Err(Error::new(
-                Self::span(env.src, n),
+                Self::span(n),
                 format!("the loop's range {from}..{to} runs backwards"),
             ));
         }
@@ -644,10 +713,9 @@ impl Lower<'_> {
         initial: Initial,
         ids: &mut Vec<u32>,
     ) -> Result<(), Error> {
-        let asts = self.asts;
-        let src = env.src;
-        for &member in asts[src as usize].list(list) {
-            let n = *self.asts[src as usize].node(member);
+        let ast = self.ast;
+        for &member in ast.list(list) {
+            let n = *self.ast.node(member);
             match n.kind {
                 Kind::Record => {
                     let id = self.record(unit, scope, env, &n, owner, initial)?;
@@ -682,8 +750,9 @@ impl Lower<'_> {
         let id = scope.declared[scope.cursor];
         scope.cursor += 1;
         let mut b = self.pool.pop().unwrap_or_default();
+        b.reset(false);
         if let Some(edge) = initial {
-            b.edges.push(edge);
+            b.last().edges.push(edge);
         }
         let sup = owner.map_or(Sup::TopLevel, Sup::Record);
         let result = self.members(unit, scope, env, n.c, id, sup, &mut b);
@@ -691,26 +760,41 @@ impl Lower<'_> {
         result.map(|()| id)
     }
 
-    /// Moves `b`'s entries into `unit` as `record`'s, and returns `b` to the
-    /// pool.
+    /// Moves `b`'s entries into `unit` as `record`'s, a segment at a time,
+    /// and returns `b` to the pool.
     fn flush(&mut self, unit: &mut Unit, record: u32, mut b: Builder) {
         let start = unit.entries.len() as u32;
-        unit.entries
-            .extend(
-                b.sets
-                    .drain(..)
+        for segment in b.segments.drain(..) {
+            if let Some((template, args, span)) = segment.apply {
+                unit.entries.push(Entry::Apply {
+                    template,
+                    args,
+                    span,
+                });
+            }
+            unit.entries
+                .extend(segment.removes.into_iter().map(|removal| match removal {
+                    Removal::All(path, span) => Entry::Remove { path, span },
+                    Removal::Edge(rel, target, span) => Entry::RemoveEdge { rel, target, span },
+                }));
+            unit.entries.extend(
+                segment
+                    .sets
+                    .into_iter()
                     .map(|(path, value, span)| Entry::Set { path, value, span }),
             );
-        unit.entries.extend(
-            b.edges
-                .drain(..)
-                .map(|(rel, target, payload, span)| Entry::Edge {
-                    rel,
-                    target,
-                    payload,
-                    span,
-                }),
-        );
+            unit.entries.extend(
+                segment
+                    .edges
+                    .into_iter()
+                    .map(|(rel, target, payload, span)| Entry::Edge {
+                        rel,
+                        target,
+                        payload,
+                        span,
+                    }),
+            );
+        }
         unit.records[record as usize].entries = Slice {
             start,
             len: (unit.entries.len() as u32) - start,
@@ -731,11 +815,10 @@ impl Lower<'_> {
         sup: Sup,
         b: &mut Builder,
     ) -> Result<(), Error> {
-        let asts = self.asts;
-        let src = env.src;
-        for &member in asts[src as usize].list(list) {
-            let n = *self.asts[src as usize].node(member);
-            let span = Self::span(src, &n);
+        let ast = self.ast;
+        for &member in ast.list(list) {
+            let n = *self.ast.node(member);
+            let span = Self::span(&n);
             match n.kind {
                 Kind::Record => {
                     self.record(unit, scope, env, &n, Some(record), None)?;
@@ -750,19 +833,23 @@ impl Lower<'_> {
                     }
                 }
                 Kind::Set => {
-                    let path = self.ast_path(src, n.a);
+                    let path = self.ast_path(n.a);
                     let value = if n.b == NONE {
                         None
                     } else {
                         Some(self.value(scope, env, n.b, sup)?)
                     };
-                    match b.sets.iter_mut().find(|e| e.0 == path) {
+                    let segment = b.last();
+                    segment
+                        .removes
+                        .retain(|r| !matches!(*r, Removal::All(p, _) if p == path));
+                    match segment.sets.iter_mut().find(|e| e.0 == path) {
                         Some(e) => *e = (path, value, span),
-                        None => b.sets.push((path, value, span)),
+                        None => segment.sets.push((path, value, span)),
                     }
                 }
                 Kind::Edge => {
-                    let rel = self.ast_path(src, n.a);
+                    let rel = self.ast_path(n.a);
                     let target = self.target(scope, env, n.b, sup)?;
                     let payload = if n.c == NONE {
                         None
@@ -772,7 +859,7 @@ impl Lower<'_> {
                     self.edge(b, (rel, target, payload, span));
                 }
                 Kind::ScopeOut | Kind::ScopeIn => {
-                    let rel = self.ast_path(src, n.a);
+                    let rel = self.ast_path(n.a);
                     let payload = if n.b == NONE {
                         None
                     } else {
@@ -791,64 +878,99 @@ impl Lower<'_> {
                         }
                     }
                 }
-                Kind::Remove => {
-                    let path = self.ast_path(src, n.a);
-                    if n.b == NONE {
-                        let before = b.sets.len() + b.edges.len();
-                        b.sets.retain(|e| e.0 != path);
-                        b.edges.retain(|e| e.0 != path);
-                        if b.sets.len() + b.edges.len() == before {
-                            return Err(Error::new(
-                                span,
-                                format!(
-                                    "`{}` has no value or edges here to remove",
-                                    self.p.path_text(path)
-                                ),
-                            ));
-                        }
-                    } else {
-                        let target = self.target(scope, env, n.b, sup)?;
-                        let wanted = self.p.value(target);
-                        let p = &self.p;
-                        match b
-                            .edges
-                            .iter()
-                            .position(|e| (e.0 == path) && (p.value(e.1) == wanted))
-                        {
-                            Some(i) => {
-                                b.edges.remove(i);
-                            }
-                            None => {
-                                return Err(Error::new(
-                                    span,
-                                    format!(
-                                        "there is no edge `{}({})` here to remove",
-                                        self.p.path_text(path),
-                                        self.text(src, self.asts[src as usize].node(n.b))
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-                Kind::Spread => self.spread(unit, scope, env, &n, record, sup, b)?,
+                Kind::Remove => self.remove(scope, env, &n, sup, b)?,
+                Kind::Spread => match self.local_template(n.a) {
+                    Some(_) => self.spread(unit, scope, env, &n, record, sup, b)?,
+                    None => self.apply(scope, env, &n, sup, b)?,
+                },
                 _ => {}
             }
         }
         Ok(())
     }
 
-    /// Adds `edge` to `b`, replacing the payload of an edge with the same
-    /// relation and target.
+    /// Lowers the removal `n` into `b`. It drops what the current segment
+    /// wrote for the path, or that edge, and is kept for when the record is
+    /// created where something before it may hold what it removes; anywhere
+    /// else, removing nothing is an error.
+    fn remove(
+        &mut self,
+        scope: &Scope,
+        env: &Env,
+        n: &Node,
+        sup: Sup,
+        b: &mut Builder,
+    ) -> Result<(), Error> {
+        let span = Self::span(n);
+        let path = self.ast_path(n.a);
+        let keep = b.keeps_removals();
+        if n.b == NONE {
+            let segment = b.last();
+            let before = segment.sets.len() + segment.edges.len();
+            segment.sets.retain(|e| e.0 != path);
+            segment.edges.retain(|e| e.0 != path);
+            let found = (segment.sets.len() + segment.edges.len()) != before;
+            if keep {
+                segment.removes.push(Removal::All(path, span));
+            } else if !found {
+                return Err(Error::new(
+                    span,
+                    format!(
+                        "`{}` has no value or edges here to remove",
+                        self.p.path_text(path)
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+
+        let target = self.target(scope, env, n.b, sup)?;
+        let wanted = self.p.value(target);
+        let p = &self.p;
+        let segment = b.segments.last_mut().expect("a builder has its base");
+        let found = match segment
+            .edges
+            .iter()
+            .position(|e| (e.0 == path) && (p.value(e.1) == wanted))
+        {
+            Some(i) => {
+                segment.edges.remove(i);
+                true
+            }
+            None => false,
+        };
+        if keep {
+            segment.removes.push(Removal::Edge(path, target, span));
+        } else if !found {
+            return Err(Error::new(
+                span,
+                format!(
+                    "there is no edge `{}({})` here to remove",
+                    self.p.path_text(path),
+                    self.text(self.ast.node(n.b))
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds `edge` to `b`'s current segment, replacing the payload of an
+    /// edge with the same relation and target, and dropping the segment's
+    /// removal of that edge.
     fn edge(&self, b: &mut Builder, edge: (PathId, ValueId, Option<ValueId>, Span)) {
         let target = self.p.value(edge.1);
-        match b
-            .edges
+        let p = &self.p;
+        let segment = b.segments.last_mut().expect("a builder has its base");
+        segment.removes.retain(
+            |r| !matches!(*r, Removal::Edge(rel, t, _) if (rel == edge.0) && (p.value(t) == target)),
+        );
+        let edges = &mut segment.edges;
+        match edges
             .iter_mut()
-            .find(|e| (e.0 == edge.0) && (self.p.value(e.1) == target))
+            .find(|e| (e.0 == edge.0) && (p.value(e.1) == target))
         {
             Some(e) => *e = edge,
-            None => b.edges.push(edge),
+            None => edges.push(edge),
         }
     }
 
@@ -858,14 +980,69 @@ impl Lower<'_> {
         match self.p.value(value) {
             Value::Record(_) | Value::Param(_) => Ok(value),
             _ => Err(Error::new(
-                Self::span(env.src, self.asts[env.src as usize].node(node)),
+                Self::span(self.ast.node(node)),
                 "an edge's target is a record or a parameter",
             )),
         }
     }
 
-    /// Inlines the spread at `n`, the next of `scope`'s declared spreads,
-    /// into `record`, whose entries see `sup`.
+    /// The node of the blueprint's own template the spread path at `list`
+    /// names: a single name that is one of its templates. Any other path
+    /// names a template of another blueprint.
+    fn local_template(&self, list: u32) -> Option<u32> {
+        match self.ast.list(list) {
+            [name] => self.templates.get(&Symbol::from_raw(*name)).copied(),
+            _ => None,
+        }
+    }
+
+    /// Starts a new segment of `b` with the spread `n` of another
+    /// blueprint's template, whose arguments are taken in order.
+    fn apply(
+        &mut self,
+        scope: &Scope,
+        env: &Env,
+        n: &Node,
+        sup: Sup,
+        b: &mut Builder,
+    ) -> Result<(), Error> {
+        let ast = self.ast;
+        let template = self.ast_path(n.a);
+        let mark = self.item_stack.len();
+        for &arg in ast.list(n.b) {
+            let arg = *ast.node(arg);
+            if arg.a != NONE {
+                self.item_stack.truncate(mark);
+                return Err(Error::new(
+                    Self::span(&arg),
+                    format!(
+                        "`{}` is a template of another blueprint, a Rust function, so its \
+                         arguments are given in order, without names",
+                        self.p.path_text(template)
+                    ),
+                ));
+            }
+            match self.value(scope, env, arg.b, sup) {
+                Ok(value) => self.item_stack.push(value),
+                Err(e) => {
+                    self.item_stack.truncate(mark);
+                    return Err(e);
+                }
+            }
+        }
+        let start = self.p.items.len() as u32;
+        let len = (self.item_stack.len() - mark) as u32;
+        self.p.items.extend(self.item_stack.drain(mark..));
+        b.segments.push(Segment {
+            apply: Some((template, Slice { start, len }, Self::span(n))),
+            ..Segment::default()
+        });
+        Ok(())
+    }
+
+    /// Inlines the spread `n` of one of the blueprint's own templates, the
+    /// next of `scope`'s declared spreads, into `record`, whose entries see
+    /// `sup`.
     #[allow(clippy::too_many_arguments)]
     fn spread(
         &mut self,
@@ -877,27 +1054,27 @@ impl Lower<'_> {
         sup: Sup,
         b: &mut Builder,
     ) -> Result<(), Error> {
-        let src = env.src;
-        let span = Self::span(src, n);
-        let path = self.ast_path(src, n.a);
-        let (t_src, t_node, mut t_scope) = std::mem::take(&mut scope.spreads[scope.spread_cursor]);
+        let span = Self::span(n);
+        let path = self.ast_path(n.a);
+        let (t_node, mut t_scope) = std::mem::take(&mut scope.spreads[scope.spread_cursor]);
         scope.spread_cursor += 1;
 
-        let asts = self.asts;
-        let t = *asts[t_src as usize].node(t_node);
-        let params = asts[t_src as usize].list(t.b);
-        let args = asts[src as usize].list(n.b);
+        let ast = self.ast;
+        let t = *ast.node(t_node);
+        unit.spreads.push((Symbol::from_raw(t.a), span));
+        let params = ast.list(t.b);
+        let args = ast.list(n.b);
 
         let unbound = ValueId(u32::MAX);
-        let mut t_env = Env::new(t_src);
+        let mut t_env = Env::new();
         t_env.params = params
             .iter()
-            .map(|&p| (Symbol::from_raw(asts[t_src as usize].node(p).a), unbound))
+            .map(|&p| (Symbol::from_raw(ast.node(p).a), unbound))
             .collect();
         let mut named = false;
         for (i, &arg) in args.iter().enumerate() {
-            let arg = *asts[src as usize].node(arg);
-            let arg_span = Self::span(src, &arg);
+            let arg = *ast.node(arg);
+            let arg_span = Self::span(&arg);
             let slot = if arg.a == NONE {
                 if named {
                     return Err(Error::new(
@@ -948,7 +1125,7 @@ impl Lower<'_> {
         let mut missing = Vec::new();
         for (slot, &param) in params.iter().enumerate() {
             if t_env.params[slot].1 == unbound {
-                match self.cached_default(t_src, param)? {
+                match self.cached_default(param)? {
                     Some(value) => t_env.params[slot].1 = value,
                     None => missing.push(format!("`{}`", self.p.name(t_env.params[slot].0))),
                 }
@@ -976,81 +1153,14 @@ impl Lower<'_> {
         )
     }
 
-    /// The template a spread in source `src` names by `path`: its source
-    /// and node.
-    fn resolve(&mut self, src: u32, path: PathId, span: Span) -> Result<(u32, u32), Error> {
-        if let Some(&found) = self.resolved.get(&(src, path)) {
-            return Ok(found);
-        }
-        let found = self.resolve_uncached(src, path, span)?;
-        self.resolved.insert((src, path), found);
-        Ok(found)
-    }
-
-    fn resolve_uncached(
-        &mut self,
-        src: u32,
-        path: PathId,
-        span: Span,
-    ) -> Result<(u32, u32), Error> {
-        let segments = self.p.path(path).to_vec();
-        let module = self.modules[src as usize];
-        let (last, prefix) = segments.split_last().expect("a path has a segment");
-
-        if prefix.is_empty() {
-            if let Some(&found) = self.templates.get(&(module, *last)) {
-                return Ok(found);
-            }
-            let mut found: Option<(u32, u32)> = None;
-            for &(used, glob) in self.uses[src as usize].clone().iter() {
-                let used_segments = self.p.path(used).to_vec();
-                let from = if glob {
-                    used
-                } else if used_segments.last() == Some(last) {
-                    let (_, prefix) = used_segments.split_last().expect("a path has a segment");
-                    self.intern_path(prefix)
-                } else {
-                    continue;
-                };
-                if let Some(&candidate) = self.templates.get(&(from, *last)) {
-                    if found.is_some_and(|f| f != candidate) {
-                        return Err(Error::new(
-                            span,
-                            format!(
-                                "template `{}` is ambiguous: more than one `use` brings one in",
-                                self.p.name(*last)
-                            ),
-                        ));
-                    }
-                    found = Some(candidate);
-                }
-            }
-            return found
-                .ok_or_else(|| Error::new(span, format!("no template `{}`", self.p.name(*last))));
-        }
-
-        let module_path = if self.p.name(prefix[0]) == "self" {
-            let mut segments = self.p.path(module).to_vec();
-            segments.extend_from_slice(&prefix[1..]);
-            self.intern_path(&segments)
-        } else {
-            self.intern_path(prefix)
-        };
-        self.templates
-            .get(&(module_path, *last))
-            .copied()
-            .ok_or_else(|| Error::new(span, format!("no template `{}`", self.p.path_text(path))))
-    }
-
-    /// Folds the integer expression at `node` of `env`'s source.
+    /// Folds the integer expression at `node`.
     fn fold(&self, env: &Env, node: u32) -> Result<i128, Error> {
-        let src = env.src;
-        let n = *self.asts[src as usize].node(node);
-        let span = Self::span(src, &n);
+        let n = *self.ast.node(node);
+        let span = Self::span(&n);
         let err = |m: &str| Error::new(span, m.to_string());
         match n.kind {
             Kind::Int => {
-                let text = self.text(src, &n);
+                let text = self.text(&n);
                 let value = parse_int(text).map_err(|m| err(&m))?;
                 match int_suffix(text) {
                     Some(ty) if cast_int(value, ty) != value => Err(err(&format!(
@@ -1061,7 +1171,7 @@ impl Lower<'_> {
                 }
             }
             Kind::Path => {
-                let list = self.asts[src as usize].list(n.a);
+                let list = self.ast.list(n.a);
                 if let [s] = list
                     && let Some(&(_, v)) = env.loops.iter().rev().find(|(name, _)| name.raw() == *s)
                 {
@@ -1107,24 +1217,23 @@ impl Lower<'_> {
     /// Lowers the value at `node` of `env`'s source, naming records of
     /// `scope`, with `super` meaning `sup`.
     fn value(&mut self, scope: &Scope, env: &Env, node: u32, sup: Sup) -> Result<ValueId, Error> {
-        let src = env.src;
-        let n = *self.asts[src as usize].node(node);
-        let span = Self::span(src, &n);
+        let n = *self.ast.node(node);
+        let span = Self::span(&n);
         let value = match n.kind {
-            Kind::Int => Value::Int(self.string_of(src, &n)),
-            Kind::Float => Value::Float(self.string_of(src, &n)),
+            Kind::Int => Value::Int(self.string_of(&n)),
+            Kind::Float => Value::Float(self.string_of(&n)),
             Kind::Bool => Value::Bool(n.a == 1),
             Kind::Str => {
-                let text = self.text(src, &n);
+                let text = self.text(&n);
                 let unescaped = unescape(&text[1..(text.len() - 1)]).map_err(|(at, m)| {
                     let at = n.start + 1 + (at as u32);
-                    Error::new(Span::new(src, at, at + 1), m)
+                    Error::new(Span::new(at, at + 1), m)
                 })?;
                 Value::Str(self.string(&unescaped))
             }
             Kind::Format => return self.format(scope, env, &n, sup),
             Kind::RawStr => {
-                let text = self.text(src, &n);
+                let text = self.text(&n);
                 let hashes = text[1..].bytes().take_while(|&c| c == b'#').count();
                 let content = text[(2 + hashes)..(text.len() - 1 - hashes)].to_string();
                 Value::Str(self.string(&content))
@@ -1132,15 +1241,15 @@ impl Lower<'_> {
             Kind::Struct => Value::Struct(self.fields(scope, env, n.a, sup)?),
             Kind::Array => Value::Array(self.items(scope, env, n.a, sup)?),
             Kind::Call => {
-                let path = self.ast_path(src, n.a);
+                let path = self.ast_path(n.a);
                 Value::Tuple(path, self.items(scope, env, n.b, sup)?)
             }
             Kind::Named => {
-                let path = self.ast_path(src, n.a);
+                let path = self.ast_path(n.a);
                 Value::Named(path, self.fields(scope, env, n.b, sup)?)
             }
             Kind::Path => {
-                let list = self.asts[src as usize].list(n.a);
+                let list = self.ast.list(n.a);
                 if let [s] = list {
                     let symbol = Symbol::from_raw(*s);
                     if let Some(&(_, v)) = env.loops.iter().rev().find(|(name, _)| *name == symbol)
@@ -1151,7 +1260,7 @@ impl Lower<'_> {
                         return Ok(self.push_value(Value::Record(id), span));
                     }
                 }
-                Value::Path(self.ast_path(src, n.a))
+                Value::Path(self.ast_path(n.a))
             }
             Kind::Indexed => {
                 let index = self.fold(env, n.b)?;
@@ -1218,25 +1327,24 @@ impl Lower<'_> {
     /// formatted into its text now, and holes showing template parameters
     /// stay holes.
     fn format(&mut self, scope: &Scope, env: &Env, n: &Node, sup: Sup) -> Result<ValueId, Error> {
-        let asts = self.asts;
-        let src = env.src;
-        let span = Self::span(src, n);
+        let ast = self.ast;
+        let span = Self::span(n);
         let mut text = String::new();
         let mut pieces: Vec<Piece> = Vec::new();
-        for &piece in asts[src as usize].list(n.a) {
-            let p = *asts[src as usize].node(piece);
+        for &piece in ast.list(n.a) {
+            let p = *ast.node(piece);
             if p.kind == Kind::Text {
-                let raw = self.text(src, &p);
+                let raw = self.text(&p);
                 let unescaped = unescape(raw).map_err(|(at, m)| {
                     let at = p.start + (at as u32);
-                    Error::new(Span::new(src, at, at + 1), m)
+                    Error::new(Span::new(at, at + 1), m)
                 })?;
                 text.push_str(&unescaped);
                 continue;
             }
 
-            let spec_text = self.text(src, &p).to_string();
-            let spec_span = Self::span(src, &p);
+            let spec_text = self.text(&p).to_string();
+            let spec_span = Self::span(&p);
             let spec = format::parse_spec(&spec_text).map_err(|m| Error::new(spec_span, m))?;
             self.check_hole(env, p.a)?;
             let value = self.value(scope, env, p.a, sup)?;
@@ -1271,8 +1379,7 @@ impl Lower<'_> {
     /// Checks that the value at `node` may be shown in a hole: a literal, a
     /// loop variable, arithmetic on numbers, or a parameter.
     fn check_hole(&self, env: &Env, node: u32) -> Result<(), Error> {
-        let src = env.src;
-        let n = *self.asts[src as usize].node(node);
+        let n = *self.ast.node(node);
         match n.kind {
             Kind::Int
             | Kind::Float
@@ -1286,14 +1393,14 @@ impl Lower<'_> {
             | Kind::ParamRef => Ok(()),
             Kind::Path
                 if matches!(
-                    self.asts[src as usize].list(n.a),
+                    self.ast.list(n.a),
                     [s] if env.loops.iter().any(|(name, _)| name.raw() == *s)
                 ) =>
             {
                 Ok(())
             }
             _ => Err(Error::new(
-                Self::span(src, &n),
+                Self::span(&n),
                 "a hole shows a number, text, a boolean, a loop variable, or a parameter",
             )),
         }
@@ -1465,13 +1572,12 @@ impl Lower<'_> {
     /// Checks that the operand at `node` may take part in arithmetic: a
     /// number, a loop variable, or arithmetic on them.
     fn check_arith(&self, env: &Env, node: u32) -> Result<(), Error> {
-        let src = env.src;
-        let n = *self.asts[src as usize].node(node);
-        let span = Self::span(src, &n);
+        let n = *self.ast.node(node);
+        let span = Self::span(&n);
         match n.kind {
             Kind::Int | Kind::Float | Kind::Neg | Kind::Bin | Kind::Cast => Ok(()),
             Kind::Path => {
-                let list = self.asts[src as usize].list(n.a);
+                let list = self.ast.list(n.a);
                 match list {
                     [s] if env.loops.iter().any(|(name, _)| name.raw() == *s) => Ok(()),
                     _ => Err(Error::new(
@@ -1502,22 +1608,21 @@ impl Lower<'_> {
         }
     }
 
-    fn string_of(&mut self, src: u32, n: &Node) -> StrId {
-        let text = self.sources[src as usize].text;
+    fn string_of(&mut self, n: &Node) -> StrId {
+        let text = self.source;
         self.string(&text[(n.start as usize)..(n.end as usize)])
     }
 
     fn fields(&mut self, scope: &Scope, env: &Env, list: u32, sup: Sup) -> Result<Slice, Error> {
-        let asts = self.asts;
-        let src = env.src;
+        let ast = self.ast;
         let mark = self.field_stack.len();
-        for &field in asts[src as usize].list(list) {
-            let f = *self.asts[src as usize].node(field);
+        for &field in ast.list(list) {
+            let f = *self.ast.node(field);
             let name = Symbol::from_raw(f.a);
             if self.field_stack[mark..].iter().any(|&(n, _)| n == name) {
                 self.field_stack.truncate(mark);
                 return Err(Error::new(
-                    Self::span(src, &f),
+                    Self::span(&f),
                     format!("field `{}` is given twice", self.p.name(name)),
                 ));
             }
@@ -1536,10 +1641,9 @@ impl Lower<'_> {
     }
 
     fn items(&mut self, scope: &Scope, env: &Env, list: u32, sup: Sup) -> Result<Slice, Error> {
-        let asts = self.asts;
-        let src = env.src;
+        let ast = self.ast;
         let mark = self.item_stack.len();
-        for &item in asts[src as usize].list(list) {
+        for &item in ast.list(list) {
             match self.value(scope, env, item, sup) {
                 Ok(value) => self.item_stack.push(value),
                 Err(e) => {

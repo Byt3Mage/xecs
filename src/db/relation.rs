@@ -321,28 +321,28 @@ pub static RELATION_KEYS: [&'static RelationKey];
 ///
 /// ```compile_fail
 /// # use xecs::{Database, schema};
-/// # schema! { namespace doc::sym_relation_mut; pub relation Friends { symmetric: many, payload: u32 } }
+/// # schema! { pub relation Friends { symmetric: many, payload: u32 } }
 /// # let mut db = Database::new();
 /// let _ = db.relation_mut::<Friends>();
 /// ```
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Rel, schema};
-/// # schema! { namespace doc::sym_rel_mut; pub relation Friends { symmetric: many, payload: u32 } }
+/// # schema! { pub relation Friends { symmetric: many, payload: u32 } }
 /// # let db = Database::new();
 /// let _ = Query::<Rel<&mut Friends>>::new(&db);
 /// ```
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Row, schema};
-/// # schema! { namespace doc::sym_row_mut; pub relation Friends { symmetric: many, payload: u32 } }
+/// # schema! { pub relation Friends { symmetric: many, payload: u32 } }
 /// # let db = Database::new();
 /// let _ = Query::<Row<&mut Friends>>::new(&db);
 /// ```
 ///
 /// ```compile_fail
 /// # use xecs::{Database, schema};
-/// # schema! { namespace doc::sym_sources; pub relation Friends { symmetric: many } }
+/// # schema! { pub relation Friends { symmetric: many } }
 /// # let mut db = Database::new();
 /// # let a = db.insert_empty().unwrap();
 /// let _ = db.relation::<Friends>().sources(a);
@@ -352,12 +352,12 @@ pub static RELATION_KEYS: [&'static RelationKey];
 ///
 /// ```compile_fail
 /// # use xecs::schema;
-/// schema! { namespace doc::sym_arity; pub relation Friends { symmetric: one, targets: many } }
+/// schema! { pub relation Friends { symmetric: one, targets: many } }
 /// ```
 ///
 /// ```compile_fail
 /// # use xecs::schema;
-/// schema! { namespace doc::sym_cycles; pub relation Friends { symmetric: many, cycles: forbidden } }
+/// schema! { pub relation Friends { symmetric: many, cycles: forbidden } }
 /// ```
 ///
 /// Parents and children take one target per source; ancestors and
@@ -365,7 +365,7 @@ pub static RELATION_KEYS: [&'static RelationKey];
 ///
 /// ```compile_fail
 /// # use xecs::{Database, schema};
-/// # schema! { namespace doc::parent_many; pub relation Likes {} }
+/// # schema! { pub relation Likes {} }
 /// # let mut db = Database::new();
 /// # let a = db.insert_empty().unwrap();
 /// let _ = db.relation::<Likes>().parent(a);
@@ -373,7 +373,7 @@ pub static RELATION_KEYS: [&'static RelationKey];
 ///
 /// ```compile_fail
 /// # use xecs::{Database, schema};
-/// # schema! { namespace doc::ancestors_cycles; pub relation Near { targets: one } }
+/// # schema! { pub relation Near { targets: one } }
 /// # let mut db = Database::new();
 /// # let a = db.insert_empty().unwrap();
 /// let _ = db.relation::<Near>().ancestors(a);
@@ -381,7 +381,7 @@ pub static RELATION_KEYS: [&'static RelationKey];
 ///
 /// ```compile_fail
 /// # use xecs::{Database, schema};
-/// # schema! { namespace doc::depth_plain; pub relation Owns { targets: one, cycles: forbidden } }
+/// # schema! { pub relation Owns { targets: one, cycles: forbidden } }
 /// # let mut db = Database::new();
 /// # let a = db.insert_empty().unwrap();
 /// let _ = db.relation::<Owns>().depth(a);

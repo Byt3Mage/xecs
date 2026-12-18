@@ -6,7 +6,6 @@ use xecs::{
 };
 
 schema! {
-    namespace test::opt;
 
     component Target: Opt<Id>;
     component Charge: Opt<f32>;

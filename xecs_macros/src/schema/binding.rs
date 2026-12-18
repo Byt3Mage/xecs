@@ -7,7 +7,7 @@ use super::{Binding, Header};
 /// A binding's handle, the checks that each field has its declared data
 /// type's `Data`, the handle's `DataType` impl, and its registration in
 /// `TYPE_KEYS`.
-pub fn expand(binding: &Binding, path: &str) -> TokenStream {
+pub fn expand(binding: &Binding, path: &TokenStream) -> TokenStream {
     let Header {
         attrs, vis, name, ..
     } = &binding.header;

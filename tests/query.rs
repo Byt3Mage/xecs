@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{Database, GetError, Id, QueryGetError, Table, With, insert, schema};
 
 schema! {
-    namespace test::query;
 
     pub component Pos: f32;
     pub component Vel: f32;

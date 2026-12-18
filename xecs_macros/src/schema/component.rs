@@ -2,11 +2,13 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::{
-    Component, ComponentData, Header, TableField, alias_list, default_value, item_impl, unit_native,
+    Component, ComponentData, Header, TableField, alias_list, default_value, item_impl,
+    removable_impl, unit_native,
 };
+
 /// A component's struct, its `Native` and `Tag` impls when it is a tag, and
 /// its `Component` impl.
-pub fn expand(component: &Component, path: &str) -> TokenStream {
+pub fn expand(component: &Component, path: &TokenStream) -> TokenStream {
     let Header {
         attrs, vis, name, ..
     } = &component.header;
@@ -68,6 +70,13 @@ pub fn expand(component: &Component, path: &str) -> TokenStream {
         _ => None,
     };
     let as_item = item_impl(name, quote!(<Self as ::xecs::Component>::Data), true, bare);
+    let removable = removable_impl(
+        name,
+        quote! {
+            db.remove::<Self>(id)
+                .expect("a blueprint's record is live when it is written");
+        },
+    );
     let aliases = alias_list(&component.header);
     let default = default_value(&component.header, quote!(<#data as ::xecs::DataType>::Data));
     quote! {
@@ -94,5 +103,6 @@ pub fn expand(component: &Component, path: &str) -> TokenStream {
         }
 
         #as_item
+        #removable
     }
 }

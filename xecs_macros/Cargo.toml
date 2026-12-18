@@ -14,4 +14,5 @@ xecs_blueprint = { path = "../xecs_blueprint" }
 
 [dev-dependencies]
 xecs = { path = ".." }
+proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
 glam = "0.30"

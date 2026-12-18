@@ -2,10 +2,13 @@ use proc_macro2::{Literal, TokenStream};
 use quote::quote;
 use syn::{Ident, Type};
 
-use super::{Header, Layout, Table, TableBody, TableField, alias_list, default_value, item_impl};
+use super::{
+    Header, Layout, Table, TableBody, TableField, alias_list, default_value, item_impl,
+    removable_impl,
+};
 
 /// A table's row struct, its views, and its `TableRow` impl.
-pub fn expand(table: &Table, path: &str) -> TokenStream {
+pub fn expand(table: &Table, path: &TokenStream) -> TokenStream {
     let Header {
         attrs, vis, name, ..
     } = &table.header;
@@ -58,7 +61,13 @@ pub fn expand(table: &Table, path: &str) -> TokenStream {
         TableBody::Fields(_) => None,
     };
     let item = item_impl(name, quote!(Self), false, bare);
-    quote!(#row #views #item)
+    let removable = removable_impl(
+        name,
+        quote! {
+            db.evict::<Self>(id);
+        },
+    );
+    quote!(#row #views #item #removable)
 }
 
 /// The fields' names and data types, in declaration order.
@@ -74,7 +83,7 @@ fn data_of(ty: &Type) -> TokenStream {
 }
 
 /// The table's `TableKey`, registered in `TABLE_KEYS`.
-fn key(table: &Table, path: &str, fields: &[TableField]) -> TokenStream {
+fn key(table: &Table, path: &TokenStream, fields: &[TableField]) -> TokenStream {
     let name = &table.header.name;
     let (names, data) = parts(fields);
     let storage = match table.layout {

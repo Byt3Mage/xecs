@@ -410,14 +410,14 @@ unsafe impl<T: TableRow> QueryData for Table<&mut T> {
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Up, schema};
-/// # schema! { namespace doc::up_cycles; component Pos: f32; relation Near { targets: one } }
+/// # schema! { component Pos: f32; relation Near { targets: one } }
 /// # let db = Database::new();
 /// let _ = Query::<Up<Near, &Pos>>::new(&db);
 /// ```
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Up, schema};
-/// # schema! { namespace doc::up_write; component Pos: f32; relation ChildOf { hierarchy } }
+/// # schema! { component Pos: f32; relation ChildOf { hierarchy } }
 /// # let db = Database::new();
 /// let _ = Query::<Up<ChildOf, &mut Pos>>::new(&db);
 /// ```
@@ -427,7 +427,7 @@ unsafe impl<T: TableRow> QueryData for Table<&mut T> {
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Rel, Up, schema};
-/// # schema! { namespace doc::up_whole; relation ChildOf { hierarchy } relation Likes { payload: u32 } }
+/// # schema! { relation ChildOf { hierarchy } relation Likes { payload: u32 } }
 /// # let db = Database::new();
 /// let _ = Query::<(Rel<&mut Likes>, Up<ChildOf, Rel<&Likes>>)>::new(&db);
 /// ```
@@ -659,7 +659,7 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
 ///
 /// ```
 /// # use xecs::{Database, Query, Row, TableQuery, With, Without, combine, schema};
-/// # schema! { namespace doc::rows_ok; pub component Enemy; pub table Threat { level: u32 } }
+/// # schema! { pub component Enemy; pub table Threat { level: u32 } }
 /// # let mut db = Database::new();
 /// let mut q = combine((
 ///     TableQuery::<&mut Threat, (), With<Enemy>>::new(&db),
@@ -672,14 +672,14 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Row, Table, schema};
-/// # schema! { namespace doc::rows_whole; pub table Threat { level: u32 } }
+/// # schema! { pub table Threat { level: u32 } }
 /// # let db = Database::new();
 /// let q = Query::<(Row<&mut Threat>, Table<&Threat>)>::new(&db);
 /// ```
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Row, TableQuery, combine, schema};
-/// # schema! { namespace doc::rows_overlap; pub table Threat { level: u32 } }
+/// # schema! { pub table Threat { level: u32 } }
 /// # let db = Database::new();
 /// let q = combine((
 ///     TableQuery::<&mut Threat>::new(&db),
@@ -689,7 +689,7 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Row, Table, With, Without, combine, schema};
-/// # schema! { namespace doc::rows_table; pub component Enemy; pub table Threat { level: u32 } }
+/// # schema! { pub component Enemy; pub table Threat { level: u32 } }
 /// # let db = Database::new();
 /// let q = combine((
 ///     Query::<Row<&mut Threat>, With<Enemy>>::new(&db),
@@ -701,7 +701,7 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
 ///
 /// ```
 /// # use xecs::{Database, Query, Row, Without, With, combine, schema};
-/// # schema! { namespace doc::rel_rows_ok; pub component Enemy; pub relation Sees { payload: u32 } }
+/// # schema! { pub component Enemy; pub relation Sees { payload: u32 } }
 /// # let mut db = Database::new();
 /// let mut q = combine((
 ///     Query::<Row<&mut Sees>, With<Enemy>>::new(&db),
@@ -714,7 +714,7 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Rel, Row, schema};
-/// # schema! { namespace doc::rel_rows_whole; pub relation Sees { payload: u32 } }
+/// # schema! { pub relation Sees { payload: u32 } }
 /// # let db = Database::new();
 /// let q = Query::<(Row<&mut Sees>, Rel<&Sees>)>::new(&db);
 /// ```
@@ -724,7 +724,7 @@ unsafe impl<S: RowStore> RowAccess for &mut S {
 ///
 /// ```compile_fail
 /// # use xecs::{Database, Query, Row, schema};
-/// # schema! { namespace doc::rel_rows_one; pub relation Holds { targets: one } }
+/// # schema! { pub relation Holds { targets: one } }
 /// # let db = Database::new();
 /// let q = Query::<Row<&Holds>>::new(&db);
 /// ```

@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{Database, Query, ReadOnlyData, SliceData, Table, Tick, schema, set};
 
 schema! {
-    namespace test::ticks;
 
     pub component Pos: f32;
     pub component Vel: f32;

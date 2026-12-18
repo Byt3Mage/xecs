@@ -5,7 +5,6 @@ use xecs::{
 };
 
 schema! {
-    namespace test::hierarchy;
 
     #[derive(Debug, Default, PartialEq)]
     pub component Local { scale: f32, offset: f32 }

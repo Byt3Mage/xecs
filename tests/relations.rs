@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{Catalog, CommandBuffer, Database, Id, Query, Rel, RelateError, Relation, With, schema};
 
 schema! {
-    namespace test::relations;
 
     pub component Pos: f32;
 
@@ -12,7 +11,7 @@ schema! {
     pub relation PartOf { targets: one, on_target_delete: delete }
     pub relation Owns { sources: one }
     pub relation Links { cycles: forbidden }
-    #[alias(test::relations::Likes)]
+    #[alias(relations::Likes)]
     pub relation Rates { targets: one, payload: u32 }
 }
 
@@ -211,8 +210,8 @@ fn payloads_default_to_the_relation() -> Result<(), Box<dyn Error>> {
 
     let catalog = Catalog::get();
     assert_eq!(
-        catalog.find("test::relations::Likes"),
-        catalog.find("test::relations::Rates")
+        catalog.find("relations::Likes"),
+        catalog.find("relations::Rates")
     );
 
     Ok(())

@@ -20,6 +20,8 @@ pub(crate) enum Tok {
     /// A hole's end, then text up to and including the closing `"`.
     FmtTail,
     Use,
+    Pub,
+    Mod,
     Template,
     For,
     In,
@@ -64,6 +66,8 @@ impl Tok {
             Tok::Str | Tok::RawStr | Tok::FmtHead => "a string",
             Tok::FmtMid | Tok::FmtTail => "the end of a hole",
             Tok::Use => "`use`",
+            Tok::Pub => "`pub`",
+            Tok::Mod => "`mod`",
             Tok::Template => "`template`",
             Tok::For => "`for`",
             Tok::In => "`in`",
@@ -99,8 +103,10 @@ impl Tok {
     }
 }
 
-const KEYWORDS: [(&str, Tok); 8] = [
+const KEYWORDS: [(&str, Tok); 10] = [
     ("use", Tok::Use),
+    ("pub", Tok::Pub),
+    ("mod", Tok::Mod),
     ("template", Tok::Template),
     ("for", Tok::For),
     ("in", Tok::In),
@@ -136,9 +142,8 @@ impl Tokens {
     }
 }
 
-/// Splits `text`, source `source`, into tokens, interning names into
-/// `symbols`.
-pub(crate) fn lex(text: &str, source: u32, symbols: &mut Symbols) -> Result<Tokens, Error> {
+/// Splits `text` into tokens, interning names into `symbols`.
+pub(crate) fn lex(text: &str, symbols: &mut Symbols) -> Result<Tokens, Error> {
     let bytes = text.as_bytes();
     let mut tokens = Tokens {
         kind: Vec::with_capacity(text.len() / 3),
@@ -147,7 +152,7 @@ pub(crate) fn lex(text: &str, source: u32, symbols: &mut Symbols) -> Result<Toke
         symbol: Vec::with_capacity(text.len() / 3),
     };
     let error = |start: usize, end: usize, message: String| {
-        Error::new(Span::new(source, start as u32, end as u32), message)
+        Error::new(Span::new(start as u32, end as u32), message)
     };
 
     // The open parentheses and brackets of each hole being lexed, innermost

@@ -1,28 +1,49 @@
 use std::fmt::Write;
 
 use xecs_blueprint::{
-    Entry, Piece, Program, Source, Type, TypeArg, TypeId, Unit, Value, ValueId, compile,
+    Entry, Error, Piece, Program, Source, Type, TypeArg, TypeId, Unit, UseTree, UseTreeId, Value,
+    ValueId, Vis, compile,
 };
 
-fn src<'a>(text: &'a str) -> Source<'a> {
+/// The header the helpers put on a line of its own before the text they
+/// are given.
+const HEADER: &str = "mod t;\n";
+
+fn src(text: &str) -> Source<'_> {
     Source {
         name: "main.bp",
-        module: "",
         text,
     }
 }
 
+/// `e` rendered as if the text had no header line.
+fn render(e: &Error, text: &str) -> String {
+    let (line, col) = e.span.line_col(text);
+    assert!(line > 1, "the error is in the header: {}", e.message);
+    format!("main.bp:{}:{col}: {}", line - 1, e.message)
+}
+
 fn ok(text: &str) -> Program {
-    match compile(src(text), &[]) {
+    let text = format!("{HEADER}{text}");
+    match compile(src(&text)) {
         Ok(program) => program,
-        Err(e) => panic!("{}", e.render(&[src(text)])),
+        Err(e) => panic!("{}", render(&e, &text)),
     }
 }
 
 fn err(text: &str) -> String {
-    match compile(src(text), &[]) {
+    let text = format!("{HEADER}{text}");
+    match compile(src(&text)) {
         Ok(_) => panic!("compiled, expected an error"),
-        Err(e) => e.render(&[src(text)]),
+        Err(e) => render(&e, &text),
+    }
+}
+
+/// The error from compiling `text` as written, without a header.
+fn raw_err(text: &str) -> String {
+    match compile(src(text)) {
+        Ok(_) => panic!("compiled, expected an error"),
+        Err(e) => e.render(&src(text)),
     }
 }
 
@@ -129,6 +150,14 @@ fn dump_unit(p: &Program, unit: &Unit) -> String {
                     if let Some(v) = payload {
                         write!(out, "={}", value(p, v)).unwrap();
                     }
+                }
+                Entry::Apply { template, args, .. } => {
+                    let args: Vec<String> = p.items(args).iter().map(|&a| value(p, a)).collect();
+                    write!(out, " ..{}({})", p.path_text(template), args.join(", ")).unwrap();
+                }
+                Entry::Remove { path, .. } => write!(out, " !{}", p.path_text(path)).unwrap(),
+                Entry::RemoveEdge { rel, target, .. } => {
+                    write!(out, " !{}({})", p.path_text(rel), value(p, target)).unwrap();
                 }
             }
             out.push(';');
@@ -528,6 +557,10 @@ fn syntax_errors() {
         "main.bp:1:1: expected a record, `for`, `template`, or `use`, found `42`"
     );
     assert_eq!(
+        err("pub 42"),
+        "main.bp:1:5: expected `use` after a visibility, found `42`"
+    );
+    assert_eq!(
         err("a { X: Y(super::) }"),
         "main.bp:1:17: expected a name, found `)`"
     );
@@ -762,7 +795,6 @@ fn optional_parentheses() {
 
 #[test]
 fn template_errors() {
-    assert_eq!(err("x { ..nope }"), "main.bp:1:5: no template `nope`");
     assert_eq!(
         err("template t { ..t } x { ..t }"),
         "main.bp:1:14: template `t` spreads itself"
@@ -789,95 +821,212 @@ fn template_errors() {
     );
 }
 
+/// The use tree `t` written out.
+fn tree(p: &Program, t: UseTreeId) -> String {
+    match p.use_tree(t) {
+        UseTree::Path { segment, rest, .. } => format!("{}::{}", p.name(segment), tree(p, rest)),
+        UseTree::Name { name, rename, .. } => match rename {
+            Some((r, _)) => format!("{} as {}", p.name(name), p.name(r)),
+            None => p.name(name).to_string(),
+        },
+        UseTree::Glob { .. } => "*".to_string(),
+        UseTree::Group { items } => {
+            let items: Vec<String> = p.use_list(items).iter().map(|&i| tree(p, i)).collect();
+            format!("{{{}}}", items.join(", "))
+        }
+    }
+}
+
 #[test]
-fn extra_sources_and_modules() {
-    let main = src("
-        use monsters::goblin;
-        use items::*;
-        a { ..goblin, ..sword, ..monsters::orc(2), ..monsters::boss::king }
+fn module_header() {
+    let text = "/// Docs.\npub(crate) mod town;\na { }";
+    let p = compile(src(text)).unwrap();
+    assert_eq!(p.name(p.module.name), "town");
+    assert_eq!(p.module.vis, Vis::Crate);
+    let s = p.module.name_span;
+    assert_eq!(&text[(s.start as usize)..(s.end as usize)], "town");
+    let s = p.module.span;
+    assert_eq!(
+        &text[(s.start as usize)..(s.end as usize)],
+        "pub(crate) mod town;"
+    );
+
+    let vis = |v: &str| {
+        let text = format!("{v} mod m;");
+        compile(src(&text)).unwrap().module.vis
+    };
+    assert_eq!(vis(""), Vis::Private);
+    assert_eq!(vis("pub"), Vis::Pub);
+    assert_eq!(vis("pub(self)"), Vis::SelfMod);
+    assert_eq!(vis("pub(super)"), Vis::Super);
+    let p = compile(src("pub(in crate::game) mod m;")).unwrap();
+    let Vis::In(path) = p.module.vis else {
+        panic!("expected `pub(in ..)`");
+    };
+    assert_eq!(p.path_text(path), "crate::game");
+
+    assert_eq!(
+        raw_err("a { }"),
+        "main.bp:1:1: a blueprint starts with its module, as in `pub mod town;`"
+    );
+    assert_eq!(
+        raw_err(""),
+        "main.bp:1:1: a blueprint starts with its module, as in `pub mod town;`"
+    );
+    assert_eq!(
+        raw_err("use x::Y;\nmod m;"),
+        "main.bp:1:1: a blueprint starts with its module, as in `pub mod town;`"
+    );
+    assert_eq!(
+        err("mod other;"),
+        "main.bp:1:1: a blueprint names one module, in its first line"
+    );
+    assert_eq!(
+        raw_err("pub(world) mod m;"),
+        "main.bp:1:5: expected `crate`, `self`, `super`, or `in` in `pub(..)`, found `world`"
+    );
+}
+
+#[test]
+fn use_trees() {
+    let p = ok("
+        use crate::game::{Health, Position as Pos, physics::*, self};
+        pub use ::other::Thing;
+        pub(crate) use super::shared::*;
+        use super::{town::{goblin, orc}};
+        a { }
         ");
-    let monsters = Source {
-        name: "monsters.bp",
-        module: "monsters",
-        text: "
-            template goblin { Goblin, ..self::boss::minion }
-            template orc($n: u8) { Orc: $n, ..helper }
-            template helper { Helper }
-            ignored { Never }
+    let trees: Vec<String> = p
+        .uses
+        .iter()
+        .map(|u| {
+            let vis = match u.vis {
+                Vis::Private => "",
+                Vis::Pub => "pub ",
+                Vis::Crate => "pub(crate) ",
+                _ => "?",
+            };
+            let colon = if u.leading_colon { "::" } else { "" };
+            format!("{vis}{colon}{}", tree(&p, u.tree))
+        })
+        .collect();
+    assert_eq!(
+        trees,
+        [
+            "crate::game::{Health, Position as Pos, physics::*, self}",
+            "pub ::other::Thing",
+            "pub(crate) super::shared::*",
+            "super::{town::{goblin, orc}}",
+        ]
+    );
+    assert_eq!(
+        err("use a::;"),
+        "main.bp:1:8: expected a name, `*`, or `{` in a `use` declaration, found `;`"
+    );
+    assert_eq!(
+        err("use a::b"),
+        "main.bp:1:9: expected `;`, found the end of the input"
+    );
+}
+
+#[test]
+fn spreads_from_other_blueprints() {
+    let out = dump(
+        "
+        boss { }
+        a { Health: 1, ..monsters::goblin(5, boss), Health: 2, !Tag, Tag2, !Likes(boss) }
+        b { ..super::town::guard, ..monsters::orc(), X }
         ",
-    };
-    let boss = Source {
-        name: "boss.bp",
-        module: "monsters::boss",
-        text: "template king { King }\ntemplate minion { Minion }",
-    };
-    let items = Source {
-        name: "items.bp",
-        module: "items",
-        text: "template sword { Sword }",
-    };
-    let p = compile(main, &[monsters, boss, items]).unwrap();
+    );
     assert_eq!(
-        dump_unit(&p, &p.main),
-        lines("#0 a: Goblin; Minion; Sword; Orc=2; Helper; King;")
+        out,
+        lines(
+            "
+            #0 boss:
+            #1 a: Health=1; ..monsters::goblin(5, #0); !Tag; !Likes(#0); Health=2; Tag2;
+            #2 b: ..super::town::guard(); ..monsters::orc(); X;
+            "
+        )
     );
-    assert!(
-        p.templates.is_empty(),
-        "only the main source's templates are kept"
+    assert_eq!(
+        dump("a { ..lib::t, A: 1, !A, B, B: 2 }"),
+        lines("#0 a: ..lib::t(); !A; B=2;"),
+        "a segment resolves its own overrides and keeps its removals"
     );
-    assert_eq!(p.uses.len(), 2);
-    assert!(!p.uses[0].glob);
-    assert_eq!(p.path_text(p.uses[0].path), "monsters::goblin");
-    assert!(p.uses[1].glob);
-    assert_eq!(p.path_text(p.uses[1].path), "items");
+    assert_eq!(
+        dump("a { ..lib::t, Likes(a), Likes(a): 3, !Likes(a) }"),
+        lines("#0 a: ..lib::t(); !Likes(#0);")
+    );
+    assert_eq!(
+        err("a { ..lib::t(n: 1) }"),
+        "main.bp:1:14: `lib::t` is a template of another blueprint, a Rust function, so its \
+         arguments are given in order, without names"
+    );
+    assert_eq!(
+        dump("a { ..nope }"),
+        lines("#0 a: ..nope();"),
+        "a single name that is not one of the blueprint's templates is another's"
+    );
+    let p = ok("template t { X } template u { ..t, ..lib::v } a { ..t, ..u }");
+    let spreads: Vec<String> = p
+        .main
+        .spreads
+        .iter()
+        .map(|&(n, _)| p.name(n).to_string())
+        .collect();
+    assert_eq!(spreads, ["t", "u", "t"]);
+    assert_eq!(dump_unit(&p, &p.main), lines("#0 a: X; ..lib::v();"));
+    let u = p.template("u").unwrap();
+    assert_eq!(dump_unit(&p, &u.unit), lines("#0: X; ..lib::v();"));
+    assert_eq!(
+        u.unit
+            .spreads
+            .iter()
+            .map(|&(n, _)| p.name(n))
+            .collect::<Vec<_>>(),
+        ["t"]
+    );
 }
 
 #[test]
-fn extra_source_errors_render_with_their_name() {
-    let main = src("use lib::*;\na { ..broken }");
-    let lib = Source {
-        name: "lib.bp",
-        module: "lib",
-        text: "template broken {\n    Of(super)\n}",
-    };
-    let sources = [main, lib];
-    let e = compile(main, &[lib]).unwrap_err();
+fn removals_at_a_template_root_are_kept() {
+    let p = ok("
+        template t($x: Entity) {
+            !Tag,
+            A,
+            !A,
+            Likes($x),
+            !Likes($x),
+            !B,
+            B: 2,
+            b { Of(super) }
+        }
+        ");
+    let t = p.template("t").unwrap();
     assert_eq!(
-        e.render(&sources),
-        "lib.bp:2:8: `super` is used at a template's root"
+        dump_unit(&p, &t.unit),
+        lines(
+            "
+            #0: !Tag; !A; !Likes($0); B=2;
+            #1 b ^0: Of(#0);
+            "
+        )
     );
-}
-
-#[test]
-fn ambiguous_imports() {
-    let main = src("use a::*;\nuse b::*;\nx { ..t }");
-    let a = Source {
-        name: "a.bp",
-        module: "a",
-        text: "template t { A }",
-    };
-    let b = Source {
-        name: "b.bp",
-        module: "b",
-        text: "template t { B }",
-    };
-    let e = compile(main, &[a, b]).unwrap_err();
     assert_eq!(
-        e.render(&[main, a, b]),
-        "main.bp:3:5: template `t` is ambiguous: more than one `use` brings one in"
+        err("template t { b { !Tag } }"),
+        "main.bp:1:18: `Tag` has no value or edges here to remove"
     );
-    let own = src("use a::*;\ntemplate t { Own }\nx { ..t }");
-    let p = compile(own, &[a]).unwrap();
     assert_eq!(
-        dump_unit(&p, &p.main),
-        "#0 x: Own;\n",
-        "the own module comes first"
+        dump("a { ..lib::t, !Likes(a), Likes(a) }"),
+        lines("#0 a: ..lib::t(); Likes(#0);"),
+        "writing again what a segment removed makes the removal redundant"
     );
 }
 
 #[test]
 fn names_and_spans() {
-    let p = ok("for i in 0..2 { n[i] { } }\nsolo { X: 1 }");
+    let text = "mod t;\nfor i in 0..2 { n[i] { } }\nsolo { X: 1 }";
+    let p = compile(src(text)).unwrap();
     let names: Vec<String> = p
         .main
         .names
@@ -893,7 +1042,6 @@ fn names_and_spans() {
     else {
         panic!("expected a set");
     };
-    let text = "for i in 0..2 { n[i] { } }\nsolo { X: 1 }";
     assert_eq!(&text[(span.start as usize)..(span.end as usize)], "X: 1");
     let vs = p.value_span(v);
     assert_eq!(&text[(vs.start as usize)..(vs.end as usize)], "1");

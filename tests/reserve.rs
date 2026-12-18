@@ -1,7 +1,6 @@
 use xecs::{Database, Id, IdsExhausted, Opt, schema, set};
 
 schema! {
-    namespace test::reserve;
 
     pub component Hp: f32;
     pub component Target: Opt<Id>;

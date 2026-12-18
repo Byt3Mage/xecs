@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{Database, GetError, Id, Rel, With, Without, combine, insert, release, schema};
 
 schema! {
-    namespace test::combine;
 
     pub component Pos: f32;
     pub component Vel: f32;

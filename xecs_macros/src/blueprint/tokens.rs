@@ -48,6 +48,76 @@ impl Text {
         &self.text[(start as usize)..(end as usize)]
     }
 
+    /// The index of the token starting at `offset`, if one does.
+    fn index(&self, offset: u32) -> Option<usize> {
+        self.spans
+            .binary_search_by_key(&offset, |&(start, _)| start)
+            .ok()
+    }
+
+    /// The text of the token at index `i`, if there is one.
+    fn token_text(&self, i: usize) -> Option<&str> {
+        let start = self.spans.get(i)?.0 as usize;
+        let end = self
+            .spans
+            .get(i + 1)
+            .map_or(self.text.len(), |&(next, _)| next as usize);
+        Some(self.text[start..end].trim_end())
+    }
+
+    /// The span of the token `skip` tokens after the one starting at
+    /// `offset`, if its text is `expect`.
+    pub fn token_after(&self, offset: u32, skip: usize, expect: &str) -> Option<Span> {
+        let i = self.index(offset)? + skip;
+        (self.token_text(i)? == expect).then(|| self.spans[i].1)
+    }
+
+    /// The span of the token `back` tokens before the one starting at
+    /// `offset`, if its text is `expect`.
+    pub fn token_before(&self, offset: u32, back: usize, expect: &str) -> Option<Span> {
+        let i = self.index(offset)?.checked_sub(back)?;
+        (self.token_text(i)? == expect).then(|| self.spans[i].1)
+    }
+
+    /// The span of each segment of the path written `skip` tokens after the
+    /// token starting at `offset`, if its segments are `segments`.
+    pub fn path_spans(&self, offset: u32, skip: usize, segments: &[&str]) -> Option<Vec<Span>> {
+        let mut i = self.index(offset)? + skip;
+        let mut spans = Vec::with_capacity(segments.len());
+        for (k, &segment) in segments.iter().enumerate() {
+            if k > 0 {
+                if (self.token_text(i)? != ":") || (self.token_text(i + 1)? != ":") {
+                    return None;
+                }
+                i += 2;
+            }
+            if self.token_text(i)? != segment {
+                return None;
+            }
+            spans.push(self.spans[i].1);
+            i += 1;
+        }
+        Some(spans)
+    }
+
+    /// The span of the first token at or after `offset` whose text is
+    /// `expect`.
+    pub fn first_from(&self, offset: u32, expect: &str) -> Option<Span> {
+        let from = self.spans.partition_point(|&(at, _)| at < offset);
+        (from..self.spans.len())
+            .find(|&i| self.token_text(i) == Some(expect))
+            .map(|i| self.spans[i].1)
+    }
+
+    /// The text and span of each token starting from `start` up to `end`.
+    pub fn tokens_in(&self, start: u32, end: u32) -> Vec<(&str, Span)> {
+        let from = self.spans.partition_point(|&(at, _)| at < start);
+        let to = self.spans.partition_point(|&(at, _)| at < end);
+        (from..to)
+            .filter_map(|i| Some((self.token_text(i)?, self.spans[i].1)))
+            .collect()
+    }
+
     fn walk(&mut self, input: TokenStream, pending: &mut Vec<String>) -> Result<()> {
         let tokens: Vec<TokenTree> = input.into_iter().collect();
         let mut i = 0;

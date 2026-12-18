@@ -6,7 +6,6 @@ use xecs::{
 };
 
 schema! {
-    namespace test::table_queries;
 
     pub component Pos: f32;
     pub component Vel: f32;

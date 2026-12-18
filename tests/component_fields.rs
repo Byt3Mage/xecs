@@ -6,7 +6,6 @@ use xecs::{
 };
 
 schema! {
-    namespace test::component_fields;
 
     pub type Vec2 = glam::Vec2 { x: f32, y: f32 };
 
@@ -171,7 +170,7 @@ fn the_struct_is_a_data_type_for_other_items() -> Result<(), Box<dyn Error>> {
 fn the_struct_is_named_only_as_a_component() {
     let _ = Database::new();
     assert!(matches!(
-        Catalog::get().find("test::component_fields::Color"),
+        Catalog::get().find("component_fields::Color"),
         Some(Def::Component(_))
     ));
 }

@@ -15,27 +15,23 @@ enum Ctx {
     Group,
 }
 
-/// Parses `tokens`, lexed from `text`, source `source`, into a syntax tree.
-pub(crate) fn parse(
-    tokens: &Tokens,
-    text: &str,
-    source: u32,
-    symbols: &Symbols,
-) -> Result<Ast, Error> {
+/// Parses `tokens`, lexed from `text`, into a syntax tree.
+pub(crate) fn parse(tokens: &Tokens, text: &str, symbols: &Symbols) -> Result<Ast, Error> {
     let mut p = Parser {
         tokens,
         text,
-        source,
         symbols,
         pos: 0,
         ast: Ast {
             nodes: Vec::with_capacity(tokens.kind.len() / 2),
             lists: Vec::with_capacity(tokens.kind.len() / 2),
+            module: 0,
             items: 0,
         },
         stack: Vec::new(),
         no_struct: false,
     };
+    p.ast.module = p.header()?;
     p.ast.items = p.file()?;
     Ok(p.ast)
 }
@@ -43,7 +39,6 @@ pub(crate) fn parse(
 struct Parser<'a> {
     tokens: &'a Tokens,
     text: &'a str,
-    source: u32,
     symbols: &'a Symbols,
     pos: usize,
     ast: Ast,
@@ -93,11 +88,7 @@ impl Parser<'_> {
     }
 
     fn span_here(&self) -> Span {
-        Span::new(
-            self.source,
-            self.tokens.start[self.pos],
-            self.tokens.end[self.pos],
-        )
+        Span::new(self.tokens.start[self.pos], self.tokens.end[self.pos])
     }
 
     /// An error at the current token: expected `what`, found it.
@@ -152,11 +143,68 @@ impl Parser<'_> {
         offset
     }
 
+    /// The header naming the blueprint's module: `vis mod name;`, first.
+    fn header(&mut self) -> Result<u32, Error> {
+        let start = self.start();
+        let vis = self.vis()?;
+        if self.peek() != Tok::Mod {
+            return Err(Error::new(
+                self.span_here(),
+                "a blueprint starts with its module, as in `pub mod town;`",
+            ));
+        }
+        self.bump();
+        let name_start = self.start();
+        let name = self.ident()?;
+        let name_end = self.prev_end();
+        self.expect(Tok::Semi)?;
+        Ok(self.node(Kind::Module, start, vis, name, name_start, name_end))
+    }
+
+    /// A visibility, possibly empty.
+    fn vis(&mut self) -> Result<u32, Error> {
+        let start = self.start();
+        if !self.eat(Tok::Pub) {
+            return Ok(self.node(Kind::Vis, start, 0, NONE, NONE, NONE));
+        }
+        if self.peek() != Tok::LParen {
+            return Ok(self.node(Kind::Vis, start, 1, NONE, NONE, NONE));
+        }
+        self.bump();
+        let (code, path) = match (self.peek(), self.tokens.symbol[self.pos]) {
+            (Tok::Super, _) => {
+                self.bump();
+                (4, NONE)
+            }
+            (Tok::In, _) => {
+                self.bump();
+                (5, self.path()?)
+            }
+            (Tok::Ident, s) if self.symbols.get(s) == "crate" => {
+                self.bump();
+                (2, NONE)
+            }
+            (Tok::Ident, s) if self.symbols.get(s) == "self" => {
+                self.bump();
+                (3, NONE)
+            }
+            _ => return Err(self.expected("`crate`, `self`, `super`, or `in` in `pub(..)`")),
+        };
+        self.expect(Tok::RParen)?;
+        Ok(self.node(Kind::Vis, start, code, path, NONE, NONE))
+    }
+
     fn file(&mut self) -> Result<u32, Error> {
         let mark = self.stack.len();
         while self.peek() != Tok::Eof {
             let item = match self.peek() {
-                Tok::Use => self.use_()?,
+                Tok::Use | Tok::Pub => self.use_()?,
+                Tok::Mod => {
+                    return Err(Error::new(
+                        self.span_here(),
+                        "a blueprint names one module, in its first line",
+                    ));
+                }
                 Tok::Template => self.template()?,
                 Tok::For => self.for_(Ctx::Group)?,
                 Tok::LBrace | Tok::Ident => self.record()?,
@@ -167,25 +215,81 @@ impl Parser<'_> {
         Ok(self.list(mark))
     }
 
+    /// `vis use tree;`.
     fn use_(&mut self) -> Result<u32, Error> {
         let start = self.start();
-        self.bump();
-        let mark = self.stack.len();
-        let mut glob = 0;
-        loop {
-            let segment = self.segment(self.stack.len() == mark)?;
-            self.stack.push(segment);
-            if !self.eat(Tok::ColonColon) {
-                break;
-            }
-            if self.eat(Tok::Star) {
-                glob = 1;
-                break;
-            }
+        let vis = self.vis()?;
+        if self.peek() != Tok::Use {
+            return Err(self.expected("`use` after a visibility"));
         }
-        let path = self.list(mark);
+        self.bump();
+        let leading = self.eat(Tok::ColonColon) as u32;
+        let tree = self.use_tree()?;
         self.expect(Tok::Semi)?;
-        Ok(self.node(Kind::Use, start, path, glob, NONE, NONE))
+        Ok(self.node(Kind::Use, start, vis, tree, leading, NONE))
+    }
+
+    /// A use tree: `*`, `{ trees }`, `segment::tree`, or `name` with an
+    /// optional `as rename`.
+    fn use_tree(&mut self) -> Result<u32, Error> {
+        let start = self.start();
+        match self.peek() {
+            Tok::Star => {
+                self.bump();
+                Ok(self.node(Kind::UseGlob, start, NONE, NONE, NONE, NONE))
+            }
+            Tok::LBrace => {
+                self.bump();
+                let mark = self.stack.len();
+                while self.peek() != Tok::RBrace {
+                    let tree = self.use_tree()?;
+                    self.stack.push(tree);
+                    if !self.eat(Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Tok::RBrace)?;
+                let list = self.list(mark);
+                Ok(self.node(Kind::UseGroup, start, list, NONE, NONE, NONE))
+            }
+            Tok::Ident | Tok::Super => {
+                let segment = self.tokens.symbol[self.pos].raw();
+                self.bump();
+                let segment_end = self.prev_end();
+                if self.eat(Tok::ColonColon) {
+                    let rest = self.use_tree()?;
+                    let id = self.ast.nodes.len() as u32;
+                    self.ast.nodes.push(Node {
+                        kind: Kind::UsePath,
+                        start,
+                        end: segment_end,
+                        a: segment,
+                        b: rest,
+                        c: NONE,
+                        d: NONE,
+                    });
+                    return Ok(id);
+                }
+                let (mut rename, mut rs, mut re) = (NONE, NONE, NONE);
+                if self.eat(Tok::As) {
+                    rs = self.start();
+                    rename = self.ident()?;
+                    re = self.prev_end();
+                }
+                let id = self.ast.nodes.len() as u32;
+                self.ast.nodes.push(Node {
+                    kind: Kind::UseName,
+                    start,
+                    end: segment_end,
+                    a: segment,
+                    b: rename,
+                    c: rs,
+                    d: re,
+                });
+                Ok(id)
+            }
+            _ => Err(self.expected("a name, `*`, or `{` in a `use` declaration")),
+        }
     }
 
     fn template(&mut self) -> Result<u32, Error> {
@@ -298,7 +402,7 @@ impl Parser<'_> {
         let lone_super = (self.peek() == Tok::Super) && (self.peek_at(1) != Tok::ColonColon);
         if lone_super {
             return Err(Error::new(
-                Span::new(self.source, start, self.tokens.end[self.pos]),
+                Span::new(start, self.tokens.end[self.pos]),
                 "`super` here must be followed by `::`; as a value, `super` names the parent record",
             ));
         }

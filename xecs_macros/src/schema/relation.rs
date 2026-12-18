@@ -1,11 +1,14 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use super::{Arity, Cycles, Header, OnDelete, Relation, alias_list, default_value, unit_native};
+use super::{
+    Arity, Cycles, Header, OnDelete, Relation, alias_list, default_value, removable_impl,
+    unit_native,
+};
 
 /// A relation's struct, its `Native`, `Component`, and `Relation` impls, and
 /// its `RowStore` impl when it has many targets per source.
-pub fn expand(relation: &Relation, path: &str) -> TokenStream {
+pub fn expand(relation: &Relation, path: &TokenStream) -> TokenStream {
     let Header {
         attrs, vis, name, ..
     } = &relation.header;
@@ -39,6 +42,13 @@ pub fn expand(relation: &Relation, path: &str) -> TokenStream {
         Arity::One => quote!(),
         Arity::Many => row_store(relation),
     };
+    let removable = removable_impl(
+        name,
+        quote! {
+            db.unrelate_all::<Self>(id)
+                .expect("a blueprint's record is live when it is written");
+        },
+    );
 
     quote! {
         #(#attrs)*
@@ -106,6 +116,7 @@ pub fn expand(relation: &Relation, path: &str) -> TokenStream {
         }
 
         #rows
+        #removable
     }
 }
 

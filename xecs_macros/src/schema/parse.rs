@@ -1,129 +1,115 @@
 //! The `schema!` grammar. Each error it reports fails compilation at the
 //! tokens at fault:
 //!
-//! A block begins with its one namespace:
-//!
-//! ```compile_fail
-//! xecs::schema! { component Health: f32; }
-//! ```
-//!
-//! ```compile_fail
-//! xecs::schema! { namespace doc::a; namespace doc::b; }
-//! ```
-//!
-//! ```compile_fail
-//! xecs::schema! { namespace ::doc::lead; }
-//! ```
-//!
 //! Items are components, tables, relations, and bindings:
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::kind; struct Health; }
+//! xecs::schema! { struct Health; }
 //! ```
 //!
 //! A relation's properties are known, valid, and given once:
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::prop; relation Holds { order: levels } }
+//! xecs::schema! { relation Holds { order: levels } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::value; relation Holds { targets: some } }
+//! xecs::schema! { relation Holds { targets: some } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::twice; relation Holds { targets: one, targets: many } }
+//! xecs::schema! { relation Holds { targets: one, targets: many } }
 //! ```
 //!
 //! `symmetric` sets both arities and allows cycles:
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::sym_arity; relation Friends { symmetric: many, targets: many } }
+//! xecs::schema! { relation Friends { symmetric: many, targets: many } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::sym_cycles; relation Friends { symmetric: many, cycles: forbidden } }
+//! xecs::schema! { relation Friends { symmetric: many, cycles: forbidden } }
 //! ```
 //!
 //! A component with its own fields has at least one:
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::empty_fields; component Color {} }
+//! xecs::schema! { component Color {} }
 //! ```
 //!
 //! `hierarchy` sets one target per source and forbidden cycles, takes no
 //! value, and excludes `symmetric`:
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::hier_targets; relation ChildOf { hierarchy, targets: many } }
+//! xecs::schema! { relation ChildOf { hierarchy, targets: many } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::hier_cycles; relation ChildOf { hierarchy, cycles: allowed } }
+//! xecs::schema! { relation ChildOf { hierarchy, cycles: allowed } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::hier_symmetric; relation ChildOf { hierarchy, symmetric: one } }
+//! xecs::schema! { relation ChildOf { hierarchy, symmetric: one } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::hier_value; relation ChildOf { hierarchy: true } }
+//! xecs::schema! { relation ChildOf { hierarchy: true } }
 //! ```
 //!
 //! `#[rows]` and `#[default]` are given once, `#[rows]` only on a table with
 //! fields, and `#[alias]` and `#[default]` not on a binding:
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::rows_twice; #[rows] #[rows] table Slot { at: u32 } }
+//! xecs::schema! { #[rows] #[rows] table Slot { at: u32 } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::default_twice; #[default] #[default] component Health: f32; }
+//! xecs::schema! { #[default] #[default] component Health: f32; }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::rows_component; #[rows] component Health: f32; }
+//! xecs::schema! { #[rows] component Health: f32; }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::rows_relation; #[rows] relation Holds {} }
+//! xecs::schema! { #[rows] relation Holds {} }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::rows_unit; #[rows] table Audited; }
+//! xecs::schema! { #[rows] table Audited; }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::alias_binding; #[alias(doc::Old)] type Pair = (u32, u32) { 0: u32, 1: u32 }; }
+//! xecs::schema! { #[alias(doc::Old)] type Pair = (u32, u32) { 0: u32, 1: u32 }; }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::default_binding; #[default] type Pair = (u32, u32) { 0: u32, 1: u32 }; }
+//! xecs::schema! { #[default] type Pair = (u32, u32) { 0: u32, 1: u32 }; }
 //! ```
 //!
 //! Fields take only `#[alias(...)]` and doc comments:
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::table_attr; table Slot { #[inline] at: u32 } }
+//! xecs::schema! { table Slot { #[inline] at: u32 } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::component_attr; component Color { #[inline] r: u8 } }
+//! xecs::schema! { component Color { #[inline] r: u8 } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::binding_attr; type Pair = (u32, u32) { #[inline] 0: u32, 1: u32 }; }
+//! xecs::schema! { type Pair = (u32, u32) { #[inline] 0: u32, 1: u32 }; }
 //! ```
 //!
 //! A column table's fields do not take the names of its view's methods, and
 //! no field takes a name starting with `__xecs_`:
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::method; table Slot { len: u32 } }
+//! xecs::schema! { table Slot { len: u32 } }
 //! ```
 //!
 //! ```compile_fail
-//! xecs::schema! { namespace doc::reserved; #[rows] table Slot { __xecs_index: u32 } }
+//! xecs::schema! { #[rows] table Slot { __xecs_index: u32 } }
 //! ```
 
 use proc_macro2::Span;
@@ -140,7 +126,6 @@ use super::{
 };
 
 mod kw {
-    syn::custom_keyword!(namespace);
     syn::custom_keyword!(component);
     syn::custom_keyword!(table);
     syn::custom_keyword!(relation);
@@ -158,24 +143,11 @@ const PROPERTIES: &str = "xecs: a relation's properties are `targets: one | many
 
 impl Parse for Schema {
     fn parse(input: ParseStream) -> Result<Self> {
-        if !input.peek(kw::namespace) {
-            return Err(input.error("xecs: a `schema!` block begins with `namespace name::space;`"));
-        }
-        input.parse::<kw::namespace>()?;
-        if input.peek(Token![::]) {
-            return Err(input.error(
-                "xecs: a namespace is a path such as `name::space`, without a leading `::`",
-            ));
-        }
-        let segments = Punctuated::<Ident, Token![::]>::parse_separated_nonempty(input)?;
-        input.parse::<Token![;]>()?;
-        let namespace = join(segments.iter());
-
         let mut items = Vec::new();
         while !input.is_empty() {
             items.push(item(input)?);
         }
-        Ok(Self { namespace, items })
+        Ok(Self { items })
     }
 }
 
@@ -258,8 +230,6 @@ fn item(input: ParseStream) -> Result<Item> {
         relation(input, attrs, vis).map(Item::Relation)
     } else if input.peek(Token![type]) {
         binding(input, attrs, vis).map(Item::Binding)
-    } else if input.peek(kw::namespace) {
-        Err(input.error("xecs: a `schema!` block has one namespace"))
     } else {
         Err(input.error("xecs: expected a `component`, `table`, `relation`, or `type` declaration"))
     }
@@ -291,7 +261,7 @@ fn component(input: ParseStream, attrs: ItemAttrs, vis: Visibility) -> Result<Co
         input.parse::<Token![:]>()?;
         let ty: Type = input.parse()?;
         input.parse::<Token![;]>()?;
-        ComponentData::Type(ty)
+        ComponentData::Type(Box::new(ty))
     } else if input.peek(syn::token::Brace) {
         let content;
         let braces = braced!(content in input);

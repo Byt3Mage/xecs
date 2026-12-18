@@ -11,13 +11,18 @@ use crate::{
 };
 
 /// Creating a blueprint's records failed.
+///
+/// A blueprint's own failures other than `FormsCycle` happen before it
+/// creates anything. Templates of other blueprints that its records spread
+/// are applied after its own records are created, and their failures leave
+/// what was created before them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum BlueprintError {
-    /// No ids were left for the records. Nothing was created.
+    /// No ids were left for the records.
     #[error(transparent)]
     IdsExhausted(#[from] IdsExhausted),
-    /// A record a template's parameter names is not alive. Nothing was
-    /// created.
+    /// A record a template's parameter names, or the record a template is
+    /// applied to, is not alive.
     #[error(transparent)]
     NotAlive(#[from] NotAlive),
     /// Relating the edge written as `edge` would close a cycle in a relation
@@ -26,8 +31,7 @@ pub enum BlueprintError {
     #[error("the edge `{edge}` would close a cycle")]
     FormsCycle { edge: &'static str },
     /// The text written as `text`, with a template's parameters filled in,
-    /// is `len` bytes, more than the `cap` its `Str` holds. Nothing was
-    /// created.
+    /// is `len` bytes, more than the `cap` its `Str` holds.
     #[error("the text `{text}` is {len} bytes, more than the {cap} its `Str` holds")]
     TextTooLong {
         text: &'static str,
@@ -81,17 +85,6 @@ pub unsafe trait Item: 'static {
     /// The component's key; `None` for a table.
     const COMPONENT: Option<&'static ComponentKey>;
 
-    /// Whether a record may name it without a value: a tag, a field-less
-    /// table, or a declaration with a default.
-    const BARE: bool;
-
-    /// The value a record naming it without a value holds.
-    ///
-    /// # Panics
-    /// Panics when `BARE` is false; the generated code checks `BARE` in a
-    /// `const` first.
-    fn bare() -> Self::Value;
-
     /// Writes `value` to the row `w` writes, for a component.
     ///
     /// # Safety
@@ -100,6 +93,42 @@ pub unsafe trait Item: 'static {
 
     /// Puts `value` into `id`'s row of the table, for a table.
     fn put(db: &mut Database, id: Id, value: &Self::Value);
+}
+
+/// A component or table a record in a blueprint may name without a value:
+/// a tag, a field-less table, or a declaration with a default. `schema!`
+/// implements it for each of them.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is written without a value, but it is not a tag, a field-less table, or \
+               declared with `#[default]`",
+    label = "this needs a value"
+)]
+pub trait Bare: Item {
+    /// The value a record naming it without a value holds.
+    fn bare() -> Self::Value;
+}
+
+/// A component, table, or relation, as a record in a blueprint removes it
+/// with `!Path` where what it removes is only known when the record is
+/// created: after a spread of another blueprint's template, or at a
+/// template's root. `schema!` implements it for each component, table, and
+/// relation it declares.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is neither a component, a table, nor a relation",
+    label = "a record removes a component, a table's row, or a relation's edges",
+    note = "one edge is removed with `!Relation(target)`"
+)]
+pub trait Removable: 'static {
+    /// Removes the component from `id`, `id`'s row of the table, or every
+    /// edge from `id` in the relation. Removing what `id` lacks does
+    /// nothing.
+    ///
+    /// # Panics
+    /// A component or relation panics if `id` is not alive; a blueprint's
+    /// records are.
+    fn remove(db: &mut Database, id: Id);
 }
 
 /// Writes one row's component values, in the order of its set's
@@ -122,6 +151,36 @@ impl RowWriter<'_> {
         // SAFETY: `C` is the next component, so when it has a column,
         // `writes[next]` is its column, and the row is within capacity.
         unsafe { write_one::<C>(value, self.data, self.writes, &mut self.next, self.row) };
+    }
+}
+
+/// Fails the record naming the component at `path` twice, when its
+/// blueprint is compiled.
+#[doc(hidden)]
+pub const fn __repeated(path: &str) -> ! {
+    const BEFORE: &[u8] = b"a record names the component `";
+    const AFTER: &[u8] = b"` twice";
+    const CAP: usize = 256;
+    let mut message = [0u8; CAP];
+    let mut len = 0;
+    let parts = [BEFORE, path.as_bytes(), AFTER];
+    let mut p = 0;
+    while p < parts.len() {
+        let part = parts[p];
+        let mut i = 0;
+        while (i < part.len()) && (len < CAP) {
+            message[len] = part[i];
+            len += 1;
+            i += 1;
+        }
+        p += 1;
+    }
+    // A path cut short may end inside a character; what is left before it
+    // is still shown.
+    let (shown, _) = message.split_at(len);
+    match core::str::from_utf8(shown) {
+        Ok(text) => panic!("{}", text),
+        Err(_) => panic!("{}", path),
     }
 }
 

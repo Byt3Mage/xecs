@@ -8,10 +8,9 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Attribute, Ident, Member, Result, Type, Visibility};
 
-/// A `schema!` block: its namespace, joined with `::`, and its items in
-/// order.
+/// A `schema!` block: its items, in order. Each item's name in the catalog
+/// is its Rust path: the module the block is in, then the item's name.
 pub struct Schema {
-    namespace: String,
     items: Vec<Item>,
 }
 
@@ -44,7 +43,7 @@ enum ComponentData {
     /// `component Name;`: a tag, whose data is itself.
     Tag,
     /// `component Name: Data;`: data of the data type `Data`.
-    Type(Type),
+    Type(Box<Type>),
     /// `component Name { fields }`: the struct is its own data, with these
     /// fields, at least one.
     Fields(Vec<TableField>),
@@ -135,7 +134,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             Item::Relation(r) => &r.header,
             Item::Binding(b) => &b.header,
         };
-        let path = format!("{}::{}", schema.namespace, header.name);
+        let name = format!("::{}", header.name);
+        let path = quote!(::core::concat!(::core::module_path!(), #name));
         match item {
             Item::Component(c) => component::expand(c, &path),
             Item::Table(t) => table::expand(t, &path),
@@ -162,9 +162,21 @@ fn alias_list(header: &Header) -> TokenStream {
     quote!(&[#(#aliases),*])
 }
 
+/// The `Removable` impl for `name`, removing it from `id` with `remove`.
+fn removable_impl(name: &Ident, remove: TokenStream) -> TokenStream {
+    quote! {
+        impl ::xecs::Removable for #name {
+            #[inline]
+            fn remove(db: &mut ::xecs::Database, id: ::xecs::Id) {
+                #remove
+            }
+        }
+    }
+}
+
 /// The `Item` impl through which `blueprint!` writes the component or table
-/// `name`, whose records hold values of `value`. `bare` is the value a
-/// record naming it without a value holds, if it has one.
+/// `name`, whose records hold values of `value`, and its `Bare` impl when
+/// `bare`, the value a record naming it without a value holds, is given.
 fn item_impl(
     name: &Ident,
     value: TokenStream,
@@ -190,15 +202,16 @@ fn item_impl(
             },
         )
     };
-    let (has_bare, bare) = match bare {
-        Some(bare) => (quote!(true), bare),
-        None => (
-            quote!(false),
-            quote!(::core::unreachable!(
-                "`BARE` is checked before `bare` is called"
-            )),
-        ),
-    };
+    let bare = bare.map(|bare| {
+        quote! {
+            impl ::xecs::Bare for #name {
+                #[inline(always)]
+                fn bare() -> Self::Value {
+                    #bare
+                }
+            }
+        }
+    });
     quote! {
         // SAFETY: `COMPONENT` is the component's key and `write` writes its
         // data with `RowWriter::component` for a component; `COMPONENT` is
@@ -206,12 +219,6 @@ fn item_impl(
         unsafe impl ::xecs::Item for #name {
             type Value = #value;
             const COMPONENT: ::core::option::Option<&'static ::xecs::ComponentKey> = #key;
-            const BARE: bool = #has_bare;
-
-            #[inline(always)]
-            fn bare() -> Self::Value {
-                #bare
-            }
 
             #[inline(always)]
             #[allow(unused_unsafe)]
@@ -224,6 +231,8 @@ fn item_impl(
                 #put
             }
         }
+
+        #bare
     }
 }
 

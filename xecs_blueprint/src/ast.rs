@@ -5,8 +5,24 @@ pub(crate) const NONE: u32 = u32::MAX;
 /// `Ast::lists`; symbols are raw `Symbol`s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// `use path;` or `use path::*;`: a = path list, b = 1 for a glob.
+    /// `vis mod name;`: a = `Vis` node, b = name symbol, c and d = the
+    /// name's start and end.
+    Module,
+    /// A visibility: a = 0 private, 1 `pub`, 2 `pub(crate)`, 3 `pub(self)`,
+    /// 4 `pub(super)`, 5 `pub(in path)`; b = the path list for 5.
+    Vis,
+    /// `vis use tree;`: a = `Vis` node, b = tree node, c = 1 when the tree
+    /// starts with `::`.
     Use,
+    /// `segment::rest`: a = segment symbol, b = rest node.
+    UsePath,
+    /// `name` or `name as rename`: a = name symbol, b = rename symbol or
+    /// `NONE`, c and d = the rename's start and end.
+    UseName,
+    /// `*`.
+    UseGlob,
+    /// `{ trees }`: a = list of tree nodes.
+    UseGroup,
     /// a = name symbol, b = param list, c = body list.
     Template,
     /// `$name: Type = default`: a = name symbol, b = type node, c = default
@@ -103,7 +119,9 @@ pub(crate) struct Node {
 pub(crate) struct Ast {
     pub(crate) nodes: Vec<Node>,
     pub(crate) lists: Vec<u32>,
-    /// The list of the source's top-level items.
+    /// The `Module` node of the source's header.
+    pub(crate) module: u32,
+    /// The list of the source's top-level items after the header.
     pub(crate) items: u32,
 }
 

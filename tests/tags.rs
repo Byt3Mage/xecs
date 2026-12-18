@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{Database, With, Without, insert, remove, schema};
 
 schema! {
-    namespace test::tags;
 
     pub component Health: f32;
     pub component Position: (u32, u32);

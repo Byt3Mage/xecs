@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{Database, Id, SliceData, insert, remove, schema, set};
 
 schema! {
-    namespace test::write;
 
     pub component Player;
     pub component Mana: u32;

@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{CommandBuffer, Database, Id, insert, remove, schema};
 
 schema! {
-    namespace test::commands;
 
     pub component Mana: u32;
     pub component Hp: f32;

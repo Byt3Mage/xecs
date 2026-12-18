@@ -14,7 +14,6 @@ impl Default for Stamp {
 }
 
 schema! {
-    namespace test::defaults;
 
     #[default]
     component Health: f32;

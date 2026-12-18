@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{CommandBuffer, Database, Edge, Id, Query, Row, TableQuery, schema};
 
 schema! {
-    namespace test::symmetric;
 
     pub component Pos: f32;
 

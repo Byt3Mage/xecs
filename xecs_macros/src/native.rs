@@ -6,8 +6,8 @@ use syn::{
 };
 
 /// Expands `#[derive(Native)]` for a struct, or for an enum with a primitive
-/// representation, registering the type under `#[native(path = a::b::C)]`
-/// when given.
+/// representation, registering the type under its Rust path when it has
+/// `#[native(register)]`.
 pub fn derive(input: &DeriveInput) -> Result<TokenStream> {
     let native = match &input.data {
         Data::Struct(data) => derive_struct(input, data)?,
@@ -19,57 +19,50 @@ pub fn derive(input: &DeriveInput) -> Result<TokenStream> {
             ));
         }
     };
-    let key = match type_path(input)? {
-        Some(path) => register(input, &path)?,
-        None => quote!(),
+    let key = if registered(input)? {
+        register(input)?
+    } else {
+        quote!()
     };
     Ok(quote!(#native #key))
 }
 
-/// The path named by `#[native(path = a::b::C)]` on the type, if any.
-fn type_path(input: &DeriveInput) -> Result<Option<syn::Path>> {
-    let mut path = None;
+/// Whether the type has `#[native(register)]`.
+fn registered(input: &DeriveInput) -> Result<bool> {
+    let mut register = false;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("native")) {
         attr.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("path") {
-                return Err(meta.error("xecs: expected `path = name::space::Name`"));
+            if !meta.path.is_ident("register") {
+                return Err(meta.error("xecs: expected `register`"));
             }
-            if path.is_some() {
-                return Err(meta.error("xecs: `path` is given more than once"));
+            if register {
+                return Err(meta.error("xecs: `register` is given more than once"));
             }
-            path = Some(meta.value()?.parse()?);
+            register = true;
             Ok(())
         })?;
     }
-    Ok(path)
+    Ok(register)
 }
 
-/// Registers the type in `TYPE_KEYS` under `path`.
-fn register(input: &DeriveInput, path: &syn::Path) -> Result<TokenStream> {
+/// Registers the type in `TYPE_KEYS` under its Rust path: the module it is
+/// declared in, then its name.
+fn register(input: &DeriveInput) -> Result<TokenStream> {
     if !input.generics.params.is_empty() {
         return Err(Error::new(
             input.generics.span(),
-            "xecs: a type registered under a path cannot be generic",
-        ));
-    }
-    if path.leading_colon.is_some() || path.segments.iter().any(|s| !s.arguments.is_none()) {
-        return Err(Error::new(
-            path.span(),
-            "xecs: expected a path such as `name::space::Name`",
+            "xecs: a registered type cannot be generic",
         ));
     }
 
     let name = &input.ident;
-    let path = path
-        .segments
-        .iter()
-        .map(|s| s.ident.to_string())
-        .collect::<Vec<_>>()
-        .join("::");
+    let suffix = format!("::{name}");
     Ok(quote! {
         const _: () = {
-            static KEY: ::xecs::TypeKey =
-                ::xecs::TypeKey::new(#path, <#name as ::xecs::Native>::SHAPE);
+            static KEY: ::xecs::TypeKey = ::xecs::TypeKey::new(
+                ::core::concat!(::core::module_path!(), #suffix),
+                <#name as ::xecs::Native>::SHAPE,
+            );
             #[::xecs::__linkme::distributed_slice(::xecs::TYPE_KEYS)]
             #[linkme(crate = ::xecs::__linkme)]
             static ENTRY: &'static ::xecs::TypeKey = &KEY;

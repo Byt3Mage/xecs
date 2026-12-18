@@ -193,13 +193,33 @@ pub enum Entry {
         payload: Option<ValueId>,
         span: Span,
     },
+    /// A spread of `template`, a template of another blueprint, with its
+    /// arguments in order: applied to the record when it is created.
+    Apply {
+        template: PathId,
+        args: Slice,
+        span: Span,
+    },
+    /// `!path` where what it removes is only known when the record is
+    /// created: after an `Apply`, or at a template's root.
+    Remove { path: PathId, span: Span },
+    /// `!rel(target)`, where `Remove` is.
+    RemoveEdge {
+        rel: PathId,
+        target: ValueId,
+        span: Span,
+    },
 }
 
 /// One record: its name, its parent (what `super` named inside it), and
-/// its entries, one per component path and one per edge, after every
-/// override and removal. Sets come first, then edges, each in the order
-/// first written. Records are numbered in pre-order, so a record's
-/// descendants, spread ones included, follow it in one run.
+/// its entries, in the order they apply. Each `Apply` starts a segment, and
+/// the entries before the first one are the record's base. Within a
+/// segment, overrides and removals of what it set itself are resolved:
+/// it holds its `Apply`, if any, then its removals, then one set per path,
+/// then one edge per relation and target, each in the order first written.
+/// A base holds removals only at a template's root. Records are numbered in
+/// pre-order, so a record's descendants, spread ones included, follow it in
+/// one run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Record {
     pub name: Option<Name>,
@@ -216,6 +236,9 @@ pub struct Unit {
     pub entries: Vec<Entry>,
     /// The records declared with a name, in declaration order.
     pub names: Vec<(Name, u32)>,
+    /// The spreads of this blueprint's own templates that were inlined,
+    /// each the template's name and where the spread is written.
+    pub spreads: Vec<(Symbol, Span)>,
 }
 
 impl Unit {
@@ -245,12 +268,66 @@ pub struct Template {
     pub span: Span,
 }
 
-/// A `use` line of the main source.
+/// A visibility, as written before `mod` or `use`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vis {
+    Private,
+    Pub,
+    /// `pub(crate)`.
+    Crate,
+    /// `pub(self)`.
+    SelfMod,
+    /// `pub(super)`.
+    Super,
+    /// `pub(in path)`.
+    In(PathId),
+}
+
+/// The blueprint's module, `vis mod name;`, which holds what the blueprint
+/// declares.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Use {
-    pub path: PathId,
-    pub glob: bool,
+pub struct Module {
+    pub vis: Vis,
+    pub name: Symbol,
+    /// The whole header.
     pub span: Span,
+    /// The module's name in the header.
+    pub name_span: Span,
+}
+
+/// A `use` declaration, as Rust reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UseItem {
+    pub vis: Vis,
+    /// Whether the tree starts with `::`.
+    pub leading_colon: bool,
+    pub tree: UseTreeId,
+    pub span: Span,
+}
+
+/// A use tree in the program's use tree arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UseTreeId(pub(crate) u32);
+
+/// One level of a use tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UseTree {
+    /// `segment::rest`.
+    Path {
+        segment: Symbol,
+        span: Span,
+        rest: UseTreeId,
+    },
+    /// `name`, or `name as rename`.
+    Name {
+        name: Symbol,
+        span: Span,
+        rename: Option<(Symbol, Span)>,
+    },
+    /// `*`.
+    Glob { span: Span },
+    /// `{ trees }`: the trees, as a slice of the use tree lists.
+    Group { items: Slice },
 }
 
 /// A compiled source: its records, its templates, and the arenas they
@@ -258,7 +335,8 @@ pub struct Use {
 #[derive(Debug)]
 pub struct Program {
     pub symbols: Symbols,
-    pub uses: Vec<Use>,
+    pub module: Module,
+    pub uses: Vec<UseItem>,
     /// The main source's top-level records, with every spread inlined.
     pub main: Unit,
     pub templates: Vec<Template>,
@@ -270,6 +348,9 @@ pub struct Program {
     pub(crate) fields: Vec<(Symbol, ValueId)>,
     /// Pieces of strings with holes.
     pub(crate) pieces: Vec<Piece>,
+    pub(crate) use_trees: Vec<UseTree>,
+    /// The trees of use tree groups.
+    pub(crate) use_lists: Vec<UseTreeId>,
     /// Segments of every path, by `paths`.
     pub(crate) segments: Vec<Symbol>,
     pub(crate) paths: Vec<Slice>,
@@ -323,6 +404,16 @@ impl Program {
     #[inline]
     pub fn fields(&self, slice: Slice) -> &[(Symbol, ValueId)] {
         &self.fields[slice.range()]
+    }
+
+    #[inline]
+    pub fn use_tree(&self, tree: UseTreeId) -> UseTree {
+        self.use_trees[tree.0 as usize]
+    }
+
+    #[inline]
+    pub fn use_list(&self, slice: Slice) -> &[UseTreeId] {
+        &self.use_lists[slice.range()]
     }
 
     #[inline]

@@ -14,7 +14,6 @@ pub enum Gait {
 }
 
 schema! {
-    namespace test::blueprint;
 
     pub type Vec2 = glam::Vec2 { x: f32, y: f32 };
 
@@ -55,27 +54,26 @@ fn edges<R: xecs::Relation>(db: &Database, id: Id) -> Vec<(Id, R::Payload)> {
         .collect()
 }
 
-mod values {
+blueprint! {
+    mod values;
     use super::*;
 
-    blueprint! {
-        /// Every kind of value.
-        all {
-            Name: "all",
-            Health: 10 * 3 + 2,
-            Speed: -1.5,
-            Hostile,
-            Pos: { x: 1.0, y: 2.0 * 3.0 },
-            Mode: Walk { speed: 2.5 },
-            Owner: other,
-            Grid: [1, 2, 3],
-            Level,
-            Color: { r: 1, g: 2, b: 3 },
-        }
-        other { Mode: Run(4.0), Color: { r: 9, g: 8, b: 7 }, Health: 7u32 as u32 }
-        still { Mode: Still, Speed: 3 as f32 / 2.0 }
-        path { Mode: crate::Gait::Run(1.0) }
+    /// Every kind of value.
+    all {
+        Name: "all",
+        Health: 10 * 3 + 2,
+        Speed: -1.5,
+        Hostile,
+        Pos: { x: 1.0, y: 2.0 * 3.0 },
+        Mode: Walk { speed: 2.5 },
+        Owner: other,
+        Grid: [1, 2, 3],
+        Level,
+        Color: { r: 1, g: 2, b: 3 },
     }
+    other { Mode: Run(4.0), Color: { r: 9, g: 8, b: 7 }, Health: 7u32 as u32 }
+    still { Mode: Still, Speed: 3 as f32 / 2.0 }
+    path { Mode: crate::Gait::Run(1.0) }
 }
 
 #[test]
@@ -104,14 +102,13 @@ fn every_kind_of_value() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-mod tables {
+blueprint! {
+    mod tables;
     use super::*;
 
-    blueprint! {
-        a { Name: "a", Stats: { strength: 3, agility: 4 }, Marked, Loot }
-        b { Stats: { strength: 1, agility: 2 }, Loot: { gold: 50 } }
-        c { Marked }
-    }
+    a { Name: "a", Stats: { strength: 3, agility: 4 }, Marked, Loot }
+    b { Stats: { strength: 1, agility: 2 }, Loot: { gold: 50 } }
+    c { Marked }
 }
 
 #[test]
@@ -130,22 +127,21 @@ fn table_rows() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-mod edges {
+blueprint! {
+    mod edges;
     use super::*;
 
-    blueprint! {
-        root {
-            Name: "root",
-            ChildOf <- {
-                left { Name: "left", ChildOf <- { leaf { Name: "leaf" } } }
-                right { Name: "right" }
-            }
-            Knows -> { known_a { } known_b { } }
-            Likes(right): 7,
+    root {
+        Name: "root",
+        ChildOf <- {
+            left { Name: "left", ChildOf <- { leaf { Name: "leaf" } } }
+            right { Name: "right" }
         }
-        pal { Friends(root): 3, Before(root) }
-        loner { Likes(loner) }
+        Knows -> { known_a { } known_b { } }
+        Likes(right): 7,
     }
+    pal { Friends(root): 3, Before(root) }
+    loner { Likes(loner) }
 }
 
 #[test]
@@ -169,21 +165,20 @@ fn edges_and_scopes() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-mod looped {
+blueprint! {
+    mod looped;
     use super::*;
 
-    blueprint! {
-        for i in 0..4 {
-            /// A numbered goblin.
-            goblin[i] {
-                Name: "goblin_{i:02}",
-                Health: 10 + i,
-                Hostile,
-            }
+    for i in 0..4 {
+        /// A numbered goblin.
+        goblin[i] {
+            Name: "goblin_{i:02}",
+            Health: 10 + i,
+            Hostile,
         }
-        for i in 0..3 {
-            { Name: "anon_{i}", Owner: goblin[i + 1] }
-        }
+    }
+    for i in 0..3 {
+        { Name: "anon_{i}", Owner: goblin[i + 1] }
     }
 }
 
@@ -224,26 +219,25 @@ fn records_with_the_same_components_share_an_archetype() -> Result<(), Box<dyn E
     Ok(())
 }
 
-mod templates {
+blueprint! {
+    mod templates;
     use super::*;
 
-    blueprint! {
-        /// A guard of `$post`, numbered `$n`.
-        template guard($n: u32, $post: Id, $hp: u32 = 30, $tag: Str<4> = "east") {
-            Name: "guard_{$n:03}_{$tag}",
-            Health: $hp,
-            Owner: $post,
-            Likes($post): 1,
-            spear { ChildOf(super), Name: "spear" }
-        }
+    /// A guard of `$post`, numbered `$n`.
+    template guard($n: u32, $post: Id, $hp: u32 = 30, $tag: Str<4> = "east") {
+        Name: "guard_{$n:03}_{$tag}",
+        Health: $hp,
+        Owner: $post,
+        Likes($post): 1,
+        spear { ChildOf(super), Name: "spear" }
+    }
 
-        template marker { Hostile }
+    template marker { Hostile }
 
-        post {
-            Name: "post",
-            g0 { ..guard(1, super) }
-            g1 { ..guard(n: 2, post: super, hp: 50), ..marker }
-        }
+    post {
+        Name: "post",
+        g0 { ..guard(1, super) }
+        g1 { ..guard(n: 2, post: super, hp: 50), ..marker }
     }
 }
 
@@ -303,13 +297,12 @@ fn template_functions_check_before_creating() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-mod cycle {
+blueprint! {
+    mod cycle;
     use super::*;
 
-    blueprint! {
-        a { Name: "a", Before(b) }
-        b { Name: "b", Before(a) }
-    }
+    a { Name: "a", Before(b) }
+    b { Name: "b", Before(a) }
 }
 
 #[test]
@@ -323,15 +316,14 @@ fn a_cycle_fails_after_creating() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-mod docs_and_names {
+blueprint! {
+    mod docs_and_names;
     use super::*;
 
-    blueprint! {
-        //! An inner doc comment documents nothing here.
+    //! An inner doc comment documents nothing here.
 
-        /// The keep.
-        r#type { Name: "type", r#struct { Name: "struct" } }
-    }
+    /// The keep.
+    r#type { Name: "type", r#struct { Name: "struct" } }
 }
 
 #[test]
@@ -340,6 +332,157 @@ fn doc_comments_and_raw_names() -> Result<(), Box<dyn Error>> {
     let r = docs_and_names::insert(&mut db)?;
     assert_eq!(name(&db, r.r#type), "type");
     assert_eq!(name(&db, r.r#struct), "struct");
+    Ok(())
+}
+
+blueprint! {
+    /// Templates the other blueprints spread.
+    pub mod town;
+    use super::{ChildOf, Health, Hostile, Id, Level, Likes, Marked, Name, Stats};
+
+    /// A guard numbered `$n`, with a spear.
+    template guard($n: u32, $hp: u32 = 30) {
+        Name: "guard_{$n}",
+        Health: $hp,
+        Hostile,
+        spear { ChildOf(super), Name: "spear" }
+    }
+
+    /// Calms a record down.
+    template calm { !Hostile, !Marked, !Likes, Level: 3 }
+
+    /// Forgets one edge.
+    template forget($who: Id) { !Likes($who) }
+
+    template tough { ..guard(0, 500), Stats: { strength: 9, agility: 1 } }
+}
+
+blueprint! {
+    mod castle;
+    use super::town::{self, guard};
+    use super::{Health, Hostile, Likes, Marked, Name, Stats};
+
+    gate {
+        Name: "gate",
+        Health: 1,
+        ..guard(1),
+        Health: 75,
+    }
+    wall { ..town::guard(2, 40), !Hostile }
+    keep {
+        Hostile,
+        Marked,
+        Likes(gate): 4,
+        Likes(wall): 5,
+        ..town::calm,
+    }
+    tower {
+        Likes(gate): 1,
+        Likes(wall): 2,
+        ..town::forget(gate),
+        Likes(keep): 3,
+    }
+    vault { ..town::tough, Stats: { strength: 2, agility: 2 } }
+    plain { ..guard(3), ..town::calm, Hostile }
+}
+
+#[test]
+fn spreads_from_other_blueprints_apply_in_order() -> Result<(), Box<dyn Error>> {
+    let mut db = Database::new();
+    let r = castle::insert(&mut db)?;
+
+    assert_eq!(name(&db, r.gate), "guard_1");
+    assert_eq!(*db.get::<&Health>(r.gate)?, 75, "written after the spread");
+    assert!(db.has::<Hostile>(r.gate)?);
+    let spears = db.relation::<ChildOf>().children(r.gate).to_vec();
+    assert_eq!(spears.len(), 1);
+    assert_eq!(name(&db, spears[0]), "spear");
+
+    assert_eq!(name(&db, r.wall), "guard_2");
+    assert_eq!(*db.get::<&Health>(r.wall)?, 40);
+    assert!(!db.has::<Hostile>(r.wall)?, "removed after the spread");
+
+    assert!(!db.has::<Hostile>(r.keep)?, "a template's root removes");
+    assert!(db.row::<Marked>(r.keep).is_none());
+    assert!(edges::<Likes>(&db, r.keep).is_empty());
+    assert_eq!(*db.get::<&Level>(r.keep)?, 3);
+
+    assert_eq!(
+        edges::<Likes>(&db, r.tower),
+        [(r.wall, 2), (r.keep, 3)],
+        "one edge removed by the template, one related after it"
+    );
+
+    assert_eq!(*db.get::<&Health>(r.vault)?, 500);
+    let stats = db.row::<Stats>(r.vault).unwrap();
+    assert_eq!((stats.strength, stats.agility), (2, 2));
+
+    assert!(
+        db.has::<Hostile>(r.plain)?,
+        "written after the template removed it"
+    );
+    assert_eq!(*db.get::<&Level>(r.plain)?, 3);
+    Ok(())
+}
+
+#[test]
+fn templates_apply_to_existing_records() -> Result<(), Box<dyn Error>> {
+    let mut db = Database::new();
+    let id = db.insert::<Health>(5)?;
+    db.write::<Hostile>(id, Hostile)?;
+    town::guard::__apply2(&mut db, id, 7, 60)?;
+    town::guard::__apply1(&mut db, id, 8)?;
+    assert_eq!(name(&db, id), "guard_8");
+    assert_eq!(*db.get::<&Health>(id)?, 30, "the default");
+    town::guard::__apply2(&mut db, id, 7, 60)?;
+    assert_eq!(name(&db, id), "guard_7");
+    assert_eq!(*db.get::<&Health>(id)?, 60);
+    assert_eq!(
+        db.relation::<ChildOf>().children(id).len(),
+        3,
+        "each application adds a spear"
+    );
+
+    town::calm::__apply0(&mut db, id)?;
+    assert!(!db.has::<Hostile>(id)?);
+    assert_eq!(*db.get::<&Level>(id)?, 3);
+
+    let dead = db.insert::<Hostile>(Hostile)?;
+    db.delete(dead)?;
+    assert_eq!(
+        town::calm::__apply0(&mut db, dead),
+        Err(BlueprintError::NotAlive(xecs::NotAlive(dead)))
+    );
+
+    let fresh = town::calm(&mut db)?;
+    assert_eq!(*db.get::<&Level>(fresh)?, 3);
+    let tough = town::tough(&mut db)?;
+    assert_eq!(name(&db, tough), "guard_0");
+    assert_eq!(*db.get::<&Health>(tough)?, 500);
+    assert_eq!(db.row::<Stats>(tough).map(|s| s.strength), Some(9));
+    Ok(())
+}
+
+#[test]
+fn unrelate_all_removes_every_edge_from_a_source() -> Result<(), Box<dyn Error>> {
+    let mut db = Database::new();
+    let a = db.insert::<Hostile>(Hostile)?;
+    let b = db.insert::<Hostile>(Hostile)?;
+    let c = db.insert::<Hostile>(Hostile)?;
+    db.relate::<Likes>(a, b)?;
+    db.relate::<Likes>(a, c)?;
+    db.relate::<Likes>(b, a)?;
+    db.relate_with::<Friends>(a, b, 1)?;
+    db.relate_with::<Friends>(c, a, 2)?;
+    assert_eq!(db.unrelate_all::<Likes>(a)?, 2);
+    assert!(edges::<Likes>(&db, a).is_empty());
+    assert!(db.relation::<Likes>().sources(b).is_empty());
+    assert_eq!(edges::<Likes>(&db, b), [(a, 0)]);
+    assert_eq!(db.unrelate_all::<Likes>(a)?, 0);
+    assert_eq!(db.unrelate_all::<Friends>(a)?, 2);
+    assert!(edges::<Friends>(&db, b).is_empty() && edges::<Friends>(&db, c).is_empty());
+    db.delete(c)?;
+    assert_eq!(db.unrelate_all::<Likes>(c), Err(xecs::NotAlive(c)));
     Ok(())
 }
 

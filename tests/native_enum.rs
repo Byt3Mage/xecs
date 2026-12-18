@@ -173,7 +173,6 @@ fn generic_enum_offsets_point_at_the_fields() {
 }
 
 xecs::schema! {
-    namespace test::native_enum;
     type Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
 }
 

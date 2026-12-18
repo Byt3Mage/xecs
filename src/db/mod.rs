@@ -539,6 +539,28 @@ impl Database {
         Ok(self.unrelate_def(R::RELATION.id(), def, src, tgt))
     }
 
+    /// Removes every edge from `src` in `R`; in a symmetric relation, every
+    /// edge `src` is an end of. Returns how many there were.
+    pub fn unrelate_all<R: Relation>(&mut self, src: Id) -> Result<usize, NotAlive> {
+        self.ids.row(src)?;
+        let rel = R::RELATION.id();
+        let def = R::DEF;
+        let (first, len) = self.edges_def(rel, def, src);
+        if len == 0 {
+            return Ok(0);
+        }
+        let size = def.edge().layout.size();
+        let mut targets = mem::take(&mut self.scratch.ids);
+        targets.clear();
+        // SAFETY: each of the `len` edges starts with its target.
+        targets.extend((0..len).map(|i| unsafe { first.add(i * size).cast::<Id>().read() }));
+        for &tgt in &targets {
+            self.unrelate_def(rel, def, src, tgt);
+        }
+        self.scratch.ids = targets;
+        Ok(len)
+    }
+
     /// Replaces the payload of the edge from `src` to `tgt` in `R`, on both
     /// ends when `R` is symmetric. Returns whether there was one. No edge is
     /// added or replaced, and cycles are not checked.
@@ -826,6 +848,36 @@ impl<const N: usize> Reserved<'_, N> {
     pub fn finish(self) {}
 }
 
+impl Database {
+    /// Writes `value`, which `write` writes, to `id`'s components of the
+    /// set `set`, adding those `id` lacks.
+    ///
+    /// # Safety
+    /// `set` is a set of this database, and `write` writes, for each
+    /// component of the set in field order, one value with
+    /// [`RowWriter::component`](crate::RowWriter::component), and nothing
+    /// else.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn __write<V>(
+        &mut self,
+        id: Id,
+        set: SetId,
+        value: &V,
+        write: impl Fn(&V, &mut crate::RowWriter<'_>),
+    ) -> Result<(), NotAlive> {
+        let r = self.ids.row(id)?;
+        let row = Written {
+            value,
+            write: &write,
+        };
+        // SAFETY: `r` is live, and the row writes the set's components in
+        // field order, as the caller states.
+        unsafe { self.write_at(r, set, row) };
+        Ok(())
+    }
+}
+
 /// One row's value, written by a blueprint's writer.
 struct Written<'v, V, F> {
     value: &'v V,
@@ -833,8 +885,8 @@ struct Written<'v, V, F> {
 }
 
 // SAFETY: `write` writes each component of the set with a column, in field
-// order, through `RowWriter::component`, as `Reserved::__place`'s caller
-// states.
+// order, through `RowWriter::component`, as the callers of
+// `Reserved::__place` and `Database::__write` state.
 unsafe impl<V, F: Fn(&V, &mut crate::RowWriter<'_>)> RowSource for Written<'_, V, F> {
     #[inline(always)]
     unsafe fn write(self, data: &mut crate::memory::TableData, writes: &[u32], row: u32) {

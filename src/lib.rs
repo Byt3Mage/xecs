@@ -15,7 +15,7 @@ pub use linkme as __linkme;
 
 pub use blueprint::BlueprintError;
 #[doc(hidden)]
-pub use blueprint::{__select_keys, Item, RowWriter};
+pub use blueprint::{__repeated, __select_keys, Bare, Item, Removable, RowWriter};
 pub use commands::{CommandBuffer, Commands};
 #[doc(hidden)]
 pub use db::ListStore;

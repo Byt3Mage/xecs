@@ -5,7 +5,6 @@ use xecs::{
 };
 
 schema! {
-    namespace test::relation_rows;
 
     pub component Pos: f32;
     pub component Enemy;

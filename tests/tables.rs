@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{Catalog, Database, Def, Id, TableRow, insert, schema};
 
 schema! {
-    namespace test::tables;
 
     pub component Amount: f32;
     pub component Player;
@@ -12,7 +11,7 @@ schema! {
     pub table Threat { level: u32, target: Id }
 
     #[derive(Debug, PartialEq)]
-    #[alias(test::tables::Timer)]
+    #[alias(tables::Timer)]
     pub table Cooldown { ticks: u32 }
 
     pub table Stunned;
@@ -286,7 +285,7 @@ fn static_tables_are_found_by_name_and_alias() {
     let catalog = Catalog::get();
     let id = Cooldown::KEY.id();
 
-    assert_eq!(catalog.find("test::tables::Cooldown"), Some(Def::Table(id)));
-    assert_eq!(catalog.find("test::tables::Timer"), Some(Def::Table(id)));
-    assert_ne!(catalog.find("test::tables::Amount"), Some(Def::Table(id)));
+    assert_eq!(catalog.find("tables::Cooldown"), Some(Def::Table(id)));
+    assert_eq!(catalog.find("tables::Timer"), Some(Def::Table(id)));
+    assert_ne!(catalog.find("tables::Amount"), Some(Def::Table(id)));
 }

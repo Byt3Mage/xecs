@@ -18,8 +18,6 @@ mod foreign {
 }
 
 schema! {
-    namespace test::bind;
-
     pub type Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
     pub type Vec2 = glam::Vec2 { x: f32, y: f32 };
     type Transform = foreign::Transform { pos: Vec3, scale: f32, owner: Id };
@@ -35,17 +33,16 @@ mod renamed {
 }
 
 schema! {
-    namespace test::bind;
-
     type Point = renamed::Point {
-        #[alias(left)] #[alias(across)]
+        #[alias(left)]
+        #[alias(across)]
         x: f32,
         y: f32
     };
 }
 
 #[derive(Clone, Copy, Native)]
-#[native(path = test::bind::Body)]
+#[native(register)]
 struct Body {
     #[native(with = Vec3)]
     velocity: glam::Vec3,
@@ -118,32 +115,32 @@ fn field_aliases_are_recorded() {
 }
 
 #[test]
-fn types_are_registered_by_path() {
+fn types_are_registered_by_rust_path() {
     let mut paths: Vec<_> = TYPE_KEYS.iter().map(|k| k.path()).collect();
     paths.sort_unstable();
     assert_eq!(
         paths,
         [
-            "test::bind::Body",
-            "test::bind::Point",
-            "test::bind::Transform",
-            "test::bind::Vec2",
-            "test::bind::Vec3",
-            "test::bind::Wrapper",
+            "bind::Body",
+            "bind::Point",
+            "bind::Transform",
+            "bind::Vec2",
+            "bind::Vec3",
+            "bind::Wrapper",
         ]
     );
 
     let catalog = Catalog::get();
     assert_eq!(
-        catalog.find("test::bind::Vec3"),
+        catalog.find("bind::Vec3"),
         Some(Def::Type(<Vec3 as DataType>::SHAPE))
     );
     assert_eq!(
-        catalog.find("test::bind::Body"),
+        catalog.find("bind::Body"),
         Some(Def::Type(<Body as Native>::SHAPE))
     );
     assert_eq!(catalog.find("u32"), Some(Def::Type(<u32 as Native>::SHAPE)));
     assert_eq!(catalog.find("Id"), Some(Def::Type(<Id as Native>::SHAPE)));
-    assert_eq!(catalog.find("test::bind"), Some(Def::Namespace));
+    assert_eq!(catalog.find("bind"), Some(Def::Namespace));
     assert_eq!(catalog.find("glam::Vec3"), None);
 }

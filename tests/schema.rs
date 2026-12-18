@@ -3,7 +3,6 @@ use std::error::Error;
 use xecs::{Catalog, Component, DataType, Database, Def, Native, Tag, insert, schema, shape::Kind};
 
 schema! {
-    namespace test::schema;
 
     pub type Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
 
@@ -58,7 +57,6 @@ fn foreign_data_is_stored_directly() -> Result<(), Box<dyn Error>> {
 mod nested {
     pub mod deeper {
         xecs::schema! {
-            namespace test::schema;
 
             pub component Armor: u32;
         }
@@ -66,34 +64,36 @@ mod nested {
 }
 
 #[test]
-fn names_come_from_the_namespace() {
-    assert_eq!(Health::KEY.path(), "test::schema::Health");
-    assert_eq!(Player::KEY.path(), "test::schema::Player");
+fn names_are_rust_paths() {
+    assert_eq!(Health::KEY.path(), "schema::Health");
+    assert_eq!(Player::KEY.path(), "schema::Player");
 }
 
 #[test]
-fn names_ignore_the_declaring_module() {
-    assert_eq!(nested::deeper::Armor::KEY.path(), "test::schema::Armor");
+fn names_follow_the_declaring_module() {
+    assert_eq!(
+        nested::deeper::Armor::KEY.path(),
+        "schema::nested::deeper::Armor"
+    );
 }
 
 mod renamed {
     xecs::schema! {
-        namespace test::schema;
 
         /// A component that was renamed twice.
-        #[alias(test::schema::Shield)]
+        #[alias(schema::Shield)]
         #[derive(PartialOrd)]
-        #[alias(test::old::Guard)]
+        #[alias(old::Guard)]
         pub component Ward: u32;
     }
 }
 
 #[test]
 fn aliases_are_recorded() {
-    assert_eq!(renamed::Ward::KEY.path(), "test::schema::Ward");
+    assert_eq!(renamed::Ward::KEY.path(), "schema::renamed::Ward");
     assert_eq!(
         renamed::Ward::KEY.aliases(),
-        ["test::schema::Shield", "test::old::Guard"]
+        ["schema::Shield", "old::Guard"]
     );
     assert!(Health::KEY.aliases().is_empty());
 }
@@ -103,18 +103,17 @@ fn names_and_aliases_resolve() {
     let catalog = Catalog::get();
     let ward = Def::Component(renamed::Ward::KEY.id());
 
-    assert_eq!(catalog.find("test::schema::Ward"), Some(ward));
-    assert_eq!(catalog.find("test::schema::Shield"), Some(ward));
-    assert_eq!(catalog.find("test::old::Guard"), Some(ward));
+    assert_eq!(catalog.find("schema::renamed::Ward"), Some(ward));
+    assert_eq!(catalog.find("schema::Shield"), Some(ward));
+    assert_eq!(catalog.find("old::Guard"), Some(ward));
     assert_eq!(
-        catalog.find("test::schema::Health"),
+        catalog.find("schema::Health"),
         Some(Def::Component(Health::KEY.id()))
     );
-    assert_eq!(catalog.find("test::schema::Missing"), None);
+    assert_eq!(catalog.find("schema::Missing"), None);
 }
 
 schema! {
-    namespace test::schema;
 
     table Ledger { #[alias(sum)] #[alias(total)] amount: u32, holder: xecs::Id }
 }

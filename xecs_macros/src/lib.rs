@@ -10,8 +10,9 @@ mod schema;
 /// the data type standing for its type with `#[native(with = DataType)]`,
 /// such as a handle bound by a `type` item in `schema!`.
 ///
-/// `#[native(path = name::space::Name)]` on the type registers it under that
-/// path. A registered type cannot be generic.
+/// `#[native(register)]` on the type registers it under its Rust path, the
+/// module it is declared in followed by its name, so other items can refer
+/// to it by name. A registered type cannot be generic.
 ///
 /// Deriving asserts that any field values that are individually valid form
 /// a valid value: the type has no invariants of its own.
@@ -23,15 +24,12 @@ pub fn derive_native(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Declares components, tables, relations, and bindings of foreign types
-/// under a namespace:
+/// Declares components, tables, relations, and bindings of foreign types:
 ///
 /// ```
 /// use xecs::{Id, schema};
 ///
 /// schema! {
-///     namespace store::stock;
-///
 ///     pub type Vec3 = glam::Vec3 { x: f32, y: f32, z: f32 };
 ///
 ///     pub component Discontinued;
@@ -56,10 +54,12 @@ pub fn derive_native(input: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// A block begins with its one namespace, followed by items of any kind in
-/// any order. An item's name is its namespace followed by its identifier,
-/// such as `store::stock::Price`. The name identifies it across processes
-/// and builds; it does not depend on the module the block is declared in.
+/// A block holds items of any kind in any order. An item's name is its
+/// Rust path: the module the block is declared in, followed by its
+/// identifier, such as `my_game::stock::Price`. Code and blueprints name it
+/// through Rust's paths and `use` declarations, and the catalog finds it at
+/// run time by the same path. Moving an item to another module renames it;
+/// `#[alias(my_game::old::Price)]` keeps its former name.
 /// Components, tables, relations, and types share one name tree: no two of
 /// them have the same name, and no name is both an item and a namespace.
 ///
@@ -206,14 +206,12 @@ pub fn schema(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Declares records and templates as typed Rust:
+/// Declares records and templates as typed Rust, in a module of their own:
 ///
 /// ```
 /// use xecs::{Database, Id, Str, blueprint, schema};
 ///
 /// schema! {
-///     namespace town;
-///
 ///     pub component Name: Str<16>;
 ///     pub component Health: u32;
 ///     pub component Hostile;
@@ -222,47 +220,66 @@ pub fn schema(input: TokenStream) -> TokenStream {
 ///     pub relation Guards { payload: f32 }
 /// }
 ///
-/// mod town_records {
+/// blueprint! {
+///     /// Monsters the other blueprints spread.
+///     pub mod monsters;
+///     use super::{ChildOf, Health, Hostile, Name};
+///
+///     /// A goblin with a club.
+///     template goblin($n: u32, $hp: u32 = 30) {
+///         Name: "goblin_{$n}",
+///         Health: $hp,
+///         Hostile,
+///         club { ChildOf(super), Name: "club" }
+///     }
+/// }
+///
+/// blueprint! {
+///     /// The town and its raider.
+///     pub mod town;
+///     use super::monsters::goblin;
 ///     use super::*;
 ///
-///     blueprint! {
-///         /// A goblin with a club.
-///         template goblin($n: u32, $hp: u32 = 30) {
-///             Name: "goblin_{$n}",
-///             Health: $hp,
-///             Hostile,
-///             club { ChildOf(super), Name: "club" }
-///         }
-///
-///         keep {
-///             Name: "keep",
-///             Pos: { x: 0.0, y: 0.0 },
-///             ChildOf <- {
-///                 for i in 0..3 {
-///                     tower[i] { Name: "tower_{i}", Pos: { x: 10.0 * i as f32, y: 5.0 } }
-///                 }
+///     keep {
+///         Name: "keep",
+///         Pos: { x: 0.0, y: 0.0 },
+///         ChildOf <- {
+///             for i in 0..3 {
+///                 tower[i] { Name: "tower_{i}", Pos: { x: 10.0 * i as f32, y: 5.0 } }
 ///             }
 ///         }
-///
-///         raider { ..goblin(1), Guards(keep): 0.5 }
 ///     }
+///
+///     raider { ..goblin(1), Health: 45, Guards(keep): 0.5 }
 /// }
 ///
 /// fn main() -> Result<(), xecs::BlueprintError> {
 ///     let mut db = Database::new();
-///     let records = town_records::insert(&mut db)?;
+///     let records = town::insert(&mut db)?;
 ///     assert_eq!(db.relation::<ChildOf>().parent(records.tower[2]), Some(records.keep));
+///     assert_eq!(db.get::<&Health>(records.raider).ok().copied(), Some(45));
 ///
-///     let goblin: Id = town_records::goblin(&mut db, 2, 40)?;
+///     let goblin: Id = monsters::goblin(&mut db, 2, 40)?;
 ///     assert_eq!(db.get::<&Health>(goblin).ok().copied(), Some(40));
 ///     Ok(())
 /// }
 /// ```
 ///
-/// A blueprint holds templates and records, naming components, tables, and
-/// relations declared with `schema!`. Every path is a Rust path, resolved
-/// where the macro is invoked. The text follows the blueprint grammar; this
-/// describes what the macro emits from it.
+/// A blueprint holds `use` declarations, templates, and records, naming
+/// components, tables, and relations declared with `schema!`. The text
+/// follows the blueprint grammar; this describes what the macro emits from
+/// it.
+///
+/// # The module
+///
+/// A blueprint starts with its module, `mod name;` with a visibility before
+/// it as Rust allows, and doc comments before that documenting it. The
+/// macro emits that module, holding the blueprint's `use` declarations and
+/// everything it emits. Every path is a Rust path, resolved in the module,
+/// so the components, relations, and templates of other blueprints the
+/// blueprint names are brought in with `use`, or named by their paths.
+/// `use` declarations take the forms Rust's do: groups, globs, `as`,
+/// visibilities, and a leading `::`.
 ///
 /// # Records
 ///
@@ -275,8 +292,6 @@ pub fn schema(input: TokenStream) -> TokenStream {
 ///   creating every top-level record, their nested records, and the records
 ///   of the templates they spread.
 ///
-/// Wrap the macro in a module to name what it emits.
-///
 /// # Templates
 ///
 /// Each template becomes `pub fn name(db: &mut Database, params..) ->
@@ -286,7 +301,18 @@ pub fn schema(input: TokenStream) -> TokenStream {
 /// function, and doc comments on a named top-level record document its field
 /// of `Records`.
 ///
-/// Spreads name templates of the same blueprint; `use` is an error here.
+/// A spread of a template of the same blueprint, named by its name alone,
+/// is written into the spreading record when compiled: its arguments may be
+/// named, and its removals act on what was written before it. Any other
+/// spread names a template of another blueprint by its Rust path, brought
+/// in with `use` or written out, and applies it to the record when the
+/// record is created, in the order written: what is written after the
+/// spread overrides what the template wrote, and `!X` after it removes X if
+/// the record holds it. Its arguments are given in order, and trailing
+/// parameters with defaults may be left out. At a template's root, `!X`
+/// removes X from the record the template is applied to. A template also
+/// emits a hidden type of its name through which spreads from other
+/// blueprints apply it.
 ///
 /// # Values
 ///
@@ -312,10 +338,13 @@ pub fn schema(input: TokenStream) -> TokenStream {
 /// Every id is reserved first. Records with the same components and tables
 /// are placed together as one set, then table rows are put, then edges are
 /// related in record order, so nested records join their parents' hierarchy
-/// parents first. Relating an edge that would close a cycle where the
-/// relation forbids one returns `BlueprintError::FormsCycle`, and what was
-/// created before it remains. Every other error happens before anything is
-/// created.
+/// parents first. Then, in record order, each spread of another blueprint's
+/// template is applied, followed by what its record writes after it.
+/// Relating an edge that would close a cycle where the relation forbids one
+/// returns `BlueprintError::FormsCycle`, and what was created before it
+/// remains. Every other error of the blueprint's own happens before anything
+/// is created; an error from applying a template of another blueprint
+/// leaves what was created before it.
 #[proc_macro]
 pub fn blueprint(input: TokenStream) -> TokenStream {
     blueprint::expand(input.into())

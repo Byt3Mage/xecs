@@ -45,14 +45,14 @@ pub trait QueryFilter: 'static {
 ///
 /// ```compile_fail
 /// # use xecs::{Cascade, Database, Query, schema};
-/// # schema! { namespace doc::cascade_plain; component Pos: f32; relation Holds { targets: one, cycles: forbidden } }
+/// # schema! { component Pos: f32; relation Holds { targets: one, cycles: forbidden } }
 /// # let db = Database::new();
 /// let _ = Query::<&Pos, Cascade<Holds>>::new(&db);
 /// ```
 ///
 /// ```compile_fail
 /// # use xecs::{Cascade, Database, Query, schema};
-/// # schema! { namespace doc::cascade_two; component Pos: f32; relation A { hierarchy } relation B { hierarchy } }
+/// # schema! { component Pos: f32; relation A { hierarchy } relation B { hierarchy } }
 /// # let db = Database::new();
 /// let _ = Query::<&Pos, (Cascade<A>, Cascade<B>)>::new(&db);
 /// ```
